@@ -1195,6 +1195,17 @@ fn empty_tree_navigation_and_pick_are_safe_but_create_is_available() {
 }
 
 #[test]
+fn capture_failure_on_scrolled_preview_resets_scroll_to_show_error() {
+    let fake = fixture();
+    let mut state = state(&fake);
+    state.preview.scroll = 30;
+    fake.fail_next_matching("capture-pane", "capture timed out");
+    assert!(state.refresh(&fake).is_err());
+    assert_eq!(state.preview.scroll, 0);
+    assert_eq!(state.preview.text().to_string(), "Error: capture timed out");
+}
+
+#[test]
 fn first_preview_failure_is_shown_and_navigation_recovers() {
     let fake = fixture();
     fake.fail_next_matching("capture-pane", "preview timed out");
