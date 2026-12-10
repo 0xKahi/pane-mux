@@ -779,12 +779,7 @@ impl State {
     fn require_pane(&mut self, pane_id: &str, tmux: &dyn Mux) -> Result<()> {
         self.refresh(tmux)?;
         anyhow::ensure!(
-            self.tree
-                .sessions
-                .iter()
-                .flat_map(|s| &s.windows)
-                .flat_map(|w| &w.panes)
-                .any(|p| p.id == pane_id),
+            self.tree.find_pane(pane_id).is_some(),
             "Cut pane no longer exists"
         );
         Ok(())
