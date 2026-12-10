@@ -7,8 +7,7 @@ use crate::picker::action::Action;
 
 /// A configured key sequence and the actions it dispatches in order.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct Chord {
     #[serde(deserialize_with = "deserialize_on")]
     #[cfg_attr(test, schemars(with = "crate::config::schema::On"))]

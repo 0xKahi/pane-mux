@@ -18,7 +18,12 @@ pub fn deep_merge(base: &mut toml::Table, user: toml::Table) {
 
 /// Parse and combine preset and optional user TOML before typed deserialization.
 pub fn from_toml(preset: &str, user: Option<&str>) -> anyhow::Result<toml::Table> {
-    let mut table = toml::from_str(preset).context("invalid preset TOML")?;
+    let table = toml::from_str(preset).context("invalid preset TOML")?;
+    overlay(table, user)
+}
+
+/// Overlay optional user TOML on an already parsed preset.
+pub(super) fn overlay(mut table: toml::Table, user: Option<&str>) -> anyhow::Result<toml::Table> {
     if let Some(user) = user {
         deep_merge(
             &mut table,
