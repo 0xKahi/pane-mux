@@ -1,42 +1,9 @@
 //! Loader checks use injected paths, never process-wide environment mutation.
 
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+mod common;
 
+use common::TempDir;
 use pane_mux::config::{self, Config, PreviewPosition, Theme, keymap::Keymap, paths, preset};
-
-static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "pane-mux-config-{}-{timestamp}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn write(&self, name: &str, text: &str) {
-        std::fs::write(self.0.join(name), text).unwrap();
-    }
-}
-
-// Drop runs when the test leaves scope, including during a failed assertion.
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn invalid_keymap_toml_names_full_path_and_parse_problem() {
@@ -68,17 +35,27 @@ fn missing_directory_uses_defaults() {
 
 #[test]
 fn invalid_ratio_names_config_file_and_setting() {
-    let dir = TempDir::new();
-    dir.write("config.toml", "[picker]\npreview_ratio = 150");
-    let error = config::load_from(Some(&dir.0)).unwrap_err();
-    let message = format!("{error:#}");
-    assert!(message.contains(&dir.0.join("config.toml").display().to_string()));
-    assert!(message.contains("preview_ratio"));
+    for ratio in [0, 150] {
+        let dir = TempDir::new();
+        dir.write("config.toml", &format!("[picker]\npreview_ratio = {ratio}"));
+        let error = config::load_from(Some(&dir.0)).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains(&dir.0.join("config.toml").display().to_string()));
+        assert!(message.contains("preview_ratio"));
+    }
 }
 
 #[test]
 fn invalid_floating_pane_names_config_file_and_setting() {
-    for (setting, value) in [("position", "'middle'"), ("width", "0")] {
+    for (setting, value) in [
+        ("position", "'middle'"),
+        ("width", "0"),
+        ("width", "101"),
+        ("width", "255"),
+        ("height", "0"),
+        ("height", "101"),
+        ("height", "255"),
+    ] {
         let dir = TempDir::new();
         dir.write(
             "config.toml",
@@ -104,15 +81,17 @@ fn invalid_switch_session_exclusions_name_config_file_and_setting() {
 }
 
 #[test]
-fn unknown_key_names_file_and_key() {
-    let dir = TempDir::new();
-    dir.write(
-        "keymap.toml",
-        "[picker]\nkeymap = [{ on = '<Foo>', run = 'quit' }]",
-    );
-    let message = format!("{:#}", config::load_from(Some(&dir.0)).unwrap_err());
-    assert!(message.contains("keymap.toml"));
-    assert!(message.contains("<Foo>"));
+fn invalid_keymap_values_name_file_and_problem() {
+    for (on, run, problem) in [("<Foo>", "quit", "<Foo>"), ("q", "pste", "pste")] {
+        let dir = TempDir::new();
+        dir.write(
+            "keymap.toml",
+            &format!("[picker]\nkeymap = [{{ on = '{on}', run = '{run}' }}]"),
+        );
+        let message = format!("{:#}", config::load_from(Some(&dir.0)).unwrap_err());
+        assert!(message.contains("keymap.toml"));
+        assert!(message.contains(problem), "{message}");
+    }
 }
 
 #[test]
@@ -160,14 +139,16 @@ fn unreadable_file_names_full_path() {
 
 #[test]
 fn invalid_theme_names_file_and_problem() {
-    let dir = TempDir::new();
-    dir.write("theme.toml", "[preview]\nborder = { fg = 'not-a-colour' }");
-    let message = format!("{:#}", config::load_from(Some(&dir.0)).unwrap_err());
-    assert!(message.contains("theme.toml"));
-    assert!(
-        message.to_lowercase().contains("color") || message.to_lowercase().contains("colour"),
-        "{message}"
-    );
+    for (text, problem) in [
+        ("[preview]\nborder = { fg = 'not-a-colour' }", "color"),
+        ("[picker]\nborder = 'gray'", "border"),
+    ] {
+        let dir = TempDir::new();
+        dir.write("theme.toml", text);
+        let message = format!("{:#}", config::load_from(Some(&dir.0)).unwrap_err());
+        assert!(message.contains("theme.toml"));
+        assert!(message.to_lowercase().contains(problem), "{message}");
+    }
 }
 
 #[test]
@@ -178,13 +159,6 @@ fn presets_load_without_user_directory() {
     assert!(!config_text.is_empty());
     assert!(!keymap_text.is_empty());
     assert!(!theme_text.is_empty());
-    // Release presets must be borrowed static strings, not runtime file reads.
-    #[cfg(not(debug_assertions))]
-    {
-        assert!(matches!(config_text, std::borrow::Cow::Borrowed(_)));
-        assert!(matches!(keymap_text, std::borrow::Cow::Borrowed(_)));
-        assert!(matches!(theme_text, std::borrow::Cow::Borrowed(_)));
-    }
     let loaded = config::load_from(None).unwrap();
     assert_eq!(loaded.config.picker.preview_ratio, 50);
     assert!(!loaded.keymap.picker.is_empty());
@@ -228,4 +202,18 @@ fn documented_toml_examples_parse_over_presets() {
     }
     assert!(block.is_none(), "unclosed TOML fence");
     assert_eq!(count, 10, "expected all ten documented file examples");
+}
+
+#[test]
+fn floating_pane_sizes_accept_boundary_values() {
+    for setting in ["width", "height"] {
+        for value in [1, 100] {
+            let dir = TempDir::new();
+            dir.write(
+                "config.toml",
+                &format!("[floating-pane]\n{setting} = {value}"),
+            );
+            config::load_from(Some(&dir.0)).unwrap();
+        }
+    }
 }

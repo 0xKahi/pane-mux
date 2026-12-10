@@ -1,55 +1,12 @@
 //! Non-interactive CLI checks: all failures must happen before terminal setup.
 
+mod common;
+
+use common::TempDir;
 use std::{
-    path::PathBuf,
-    process::{Command, Output, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    process::{Command, Output},
+    time::{Duration, Instant},
 };
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "pane-mux-cli-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pane-mux"));
-        command
-            .env("PANE_MUX_CONFIG_HOME", &self.0)
-            .env("TMUX_TMPDIR", &self.0)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .env_remove("REX_BLOCK")
-            .env_remove("REX_SESSION")
-            .env_remove("REX_SERVER")
-            .env_remove("REX_CLIENT")
-            .env_remove("PANE_MUX_BACKEND")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn run(command: &mut Command) -> Output {
     let mut child = command.spawn().unwrap();
@@ -113,54 +70,16 @@ fn move_pane_unknown_target_fails_before_terminal_setup() {
 }
 
 #[test]
-fn invalid_keymap_from_config_home_names_file() {
-    let dir = TempDir::new();
-    std::fs::write(dir.0.join("keymap.toml"), "[picker\n").unwrap();
-    let output = run(dir.command().arg("picker"));
-    let stderr = assert_error(&output);
-    assert!(stderr.contains(&dir.0.join("keymap.toml").display().to_string()));
-    assert!(stderr.contains("TOML parse error"));
-}
-
-#[test]
-fn invalid_known_values_exit_two_and_name_file_and_setting() {
-    for (file, text, setting) in [
-        (
-            "config.toml",
-            "[switch-session]\nexclude_from_recency = '_popup'",
-            "exclude_from_recency",
-        ),
-        ("theme.toml", "[picker]\nborder = 'gray'", "border"),
-        (
-            "config.toml",
-            "[floating-pane]\nposition = 'middle'",
-            "position",
-        ),
-        ("config.toml", "[floating-pane]\nwidth = 0", "width"),
-        (
-            "config.toml",
-            "[picker]\npreview_ratio = 150",
-            "preview_ratio",
-        ),
-        (
-            "keymap.toml",
-            "[picker]\nkeymap = [{ on = '<Foo>', run = 'quit' }]",
-            "<Foo>",
-        ),
-        (
-            "keymap.toml",
-            "[picker]\nkeymap = [{ on = 'q', run = 'pste' }]",
-            "pste",
-        ),
+fn invalid_config_files_exit_two_before_terminal_setup() {
+    // Loader tests own diagnostic content; the CLI owns exit status and UI safety.
+    for (file, text) in [
+        ("config.toml", "[picker]\npreview_ratio = 150"),
+        ("theme.toml", "[preview]\nborder = { fg = 'not-a-colour' }"),
+        ("keymap.toml", "[picker\n"),
     ] {
         let dir = TempDir::new();
-        std::fs::write(dir.0.join(file), text).unwrap();
-        let stderr = assert_error(&run(dir.command().arg("picker")));
-        assert!(
-            stderr.contains(&dir.0.join(file).display().to_string()),
-            "{stderr}"
-        );
-        assert!(stderr.contains(setting), "{stderr}");
+        dir.write(file, text);
+        assert_error(&run(dir.command().arg("picker")));
     }
 }
 

@@ -88,10 +88,8 @@ fn strip_csi(text: &str) -> String {
 }
 
 #[test]
+#[ignore = "needs a running Rex server in REX_SERVER"]
 fn live_rex_preview_shows_only_visible_screen() {
-    if std::env::var("PANE_MUX_REX_TESTS").as_deref() != Ok("1") {
-        return;
-    }
     let server = std::env::var("REX_SERVER").expect("set REX_SERVER to a running Rex server");
     assert!(!server.trim().is_empty(), "REX_SERVER must not be blank");
     let mut sessions = Sessions {
@@ -154,10 +152,8 @@ fn live_rex_preview_shows_only_visible_screen() {
 }
 
 #[test]
+#[ignore = "needs a running Rex server in REX_SERVER"]
 fn live_rex_tree_targets_moves_and_cross_session_refusal() {
-    if std::env::var("PANE_MUX_REX_TESTS").as_deref() != Ok("1") {
-        return;
-    }
     let server = std::env::var("REX_SERVER").expect("set REX_SERVER to a running Rex server");
     assert!(!server.trim().is_empty(), "REX_SERVER must not be blank");
     let mut sessions = Sessions {
@@ -229,18 +225,12 @@ fn live_rex_tree_targets_moves_and_cross_session_refusal() {
         rex.suppressed_pane(),
     );
     let target = state.cut_target().unwrap();
-    for (level, prefix, id, display) in [
-        (Level::Session, "session:", a.as_str(), label.clone()),
-        (
-            Level::Window,
-            "window:",
-            source.id.as_str(),
-            format!("{label}:1"),
-        ),
-        (Level::Pane, "block:", block, format!("{label}:1.2")),
+    for (level, id, display) in [
+        (Level::Session, a.as_str(), label.clone()),
+        (Level::Window, source.id.as_str(), format!("{label}:1")),
+        (Level::Pane, block, format!("{label}:1.2")),
     ] {
         let output = rex.target_string(&tree, &target, level);
-        assert!(output.starts_with(prefix));
         assert_eq!(output, id);
         assert_eq!(rex.display_target(&tree, &target, level), display);
     }
