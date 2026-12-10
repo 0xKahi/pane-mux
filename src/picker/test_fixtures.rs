@@ -1,7 +1,12 @@
 use crate::{
+    config::{keymap::Keymap, preset},
     mux::{BackendKind, Pane, Session, Tree, Window},
     tmux::FakeTmux,
 };
+
+pub(super) fn preset_keymap() -> Keymap {
+    Keymap::from_toml(&preset::keymap(), None).unwrap()
+}
 
 pub(super) fn rex_shaped() -> FakeTmux {
     let pane = |id: &str, index, command: &str, floating| Pane {

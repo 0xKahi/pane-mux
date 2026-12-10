@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     config::preset,
+    picker::test_fixtures::preset_keymap,
     tmux::{FakeTmux, FloatMux, sample_tree},
 };
 
@@ -12,42 +13,35 @@ fn fixture() -> FakeTmux {
         index: 1,
         name: "editor".into(),
         active: true,
-        zoomed: false,
-        stash_source: None,
         panes: vec![
             Pane {
                 id: "%10".into(),
                 index: 0,
                 active: true,
                 command: "nvim".into(),
-                mode: String::new(),
-                floating: false,
+                ..Pane::default()
             },
             Pane {
                 id: "%11".into(),
                 index: 2,
-                active: false,
                 command: "sh".into(),
-                mode: String::new(),
-                floating: false,
+                ..Pane::default()
             },
         ],
+        ..Window::default()
     });
     tree.sessions[1].windows.push(Window {
         id: "@20".into(),
         index: 2,
         name: "logs".into(),
-        active: false,
-        zoomed: false,
-        stash_source: None,
         panes: vec![Pane {
             id: "%20".into(),
             index: 0,
             active: true,
             command: "tail".into(),
-            mode: String::new(),
-            floating: false,
+            ..Pane::default()
         }],
+        ..Window::default()
     });
     FakeTmux::new(tree)
         .with_current(Current {
@@ -67,7 +61,7 @@ fn state(fake: &FakeTmux) -> State {
 }
 
 fn key(state: &mut State, fake: &FakeTmux, text: &str) -> Option<Exit> {
-    let keymap = Keymap::from_toml(&preset::keymap(), None).unwrap();
+    let keymap = preset_keymap();
     state.handle_key(text.parse().unwrap(), &keymap, fake)
 }
 
@@ -111,7 +105,7 @@ fn stash_counts_load_and_refresh_from_fake_options() {
 fn default_find_bindings_and_which_listing() {
     let fake = fixture();
     let mut state = state(&fake);
-    let map = Keymap::from_toml(&preset::keymap(), None).unwrap();
+    let map = preset_keymap();
     for (keys, action) in [
         (
             vec!["<Space>", "/"],
@@ -248,10 +242,12 @@ fn find_regex_smart_case_invalid_and_unchanged_queries() {
 
 #[test]
 fn find_smart_uppercase_does_not_match_lowercase_only() {
-    let fake = FakeTmux::new(sample_tree(&["api", "work"]));
+    let fake = FakeTmux::new(sample_tree(&["api", "work", "logs"]));
     let mut state = state(&fake);
+    key(&mut state, &fake, "G");
+    assert_eq!(state.session.as_deref(), Some("$2"));
     find(&mut state, &fake, "Work", false, Case::Smart);
-    assert_eq!(state.session.as_deref(), Some("$0"));
+    assert_eq!(state.session.as_deref(), Some("$2"));
 }
 
 #[test]
@@ -286,10 +282,7 @@ fn finder_follows_focus_after_h_and_l() {
         id: "@10".into(),
         index: 1,
         name: "blog".into(),
-        active: false,
-        zoomed: false,
-        stash_source: None,
-        panes: vec![],
+        ..Window::default()
     });
     let fake = FakeTmux::new(tree);
     let mut state = state(&fake);
@@ -311,10 +304,7 @@ fn escape_order_and_finder_survives_refresh() {
     let mut state = state(&fake);
     find(&mut state, &fake, "log", false, Case::Smart);
     state.message = Some("error".into());
-    state.which = Which::start(
-        "g".parse().unwrap(),
-        &Keymap::from_toml(&preset::keymap(), None).unwrap().picker,
-    );
+    state.which = Which::start("g".parse().unwrap(), &preset_keymap().picker);
     state.apply(&Action::Escape, &fake);
     assert!(state.which.is_none());
     assert!(state.popup.is_some());
