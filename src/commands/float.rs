@@ -68,7 +68,17 @@ struct Source {
     state: FloatWindow,
 }
 
+#[cfg(test)]
 fn resolve(target: Option<&str>, tmux: &dyn FloatMux, inside: bool) -> Result<Source> {
+    Ok(resolve_with_tree(target, tmux, inside)?.0)
+}
+
+/// Keep resolution's model snapshot local to this command; never cache across actions.
+fn resolve_with_tree(
+    target: Option<&str>,
+    tmux: &dyn FloatMux,
+    inside: bool,
+) -> Result<(Source, crate::mux::Tree)> {
     ensure!(
         target.is_some() || inside,
         "float requires a target outside tmux"
@@ -80,11 +90,12 @@ fn resolve(target: Option<&str>, tmux: &dyn FloatMux, inside: bool) -> Result<So
         session.name != "pmux" || window.stash_source.is_none(),
         "float commands cannot target a stash window"
     );
-    Ok(Source {
+    let source = Source {
         window: window.id.clone(),
         name: format!("{}:{}", session.name, window.index),
         state: tmux.float_window(&window.id)?,
-    })
+    };
+    Ok((source, tree))
 }
 
 /// Stash ownership and matching windows from one model snapshot.
@@ -95,8 +106,7 @@ struct StashState {
     snapshots: Vec<(String, FloatWindow)>,
 }
 
-fn stash_state(tmux: &dyn FloatMux, source: &str) -> Result<StashState> {
-    let tree = tmux.tree()?;
+fn stash_state(tree: crate::mux::Tree, source: &str) -> Result<StashState> {
     let session = tree.sessions.iter().find(|s| s.name == "pmux");
     if let Some(session) = session {
         ensure!(session.stash, "session pmux is not a pane-mux stash");
@@ -133,15 +143,19 @@ fn create_stash(tmux: &dyn FloatMux, source: &Source, session: Option<&str>) -> 
         .find(|s| s.name == "pmux")
         .context("stash session disappeared")?
         .id;
-    tmux.set_option("session", id, "@pmux_stash", "1")?;
-    tmux.set_option("-w", &window, "@pmux_source", &source.window)?;
+    tmux.set_options(OptionScope::Session, id, &[("@pmux_stash", "1")])?;
+    tmux.set_options(
+        OptionScope::Window,
+        &window,
+        &[("@pmux_source", &source.window)],
+    )?;
     Ok(window)
 }
 
 fn command(
     target: Option<&str>,
     tmux: &dyn FloatMux,
-    operation: impl FnOnce(&Source, &dyn FloatMux) -> Result<()>,
+    operation: impl FnOnce(&Source, &dyn FloatMux, &StashState) -> Result<()>,
 ) -> Result<Outcome> {
     let inside = tmux.in_client();
     ensure!(
@@ -150,14 +164,15 @@ fn command(
     );
     let path = format!("{}.pane-mux-float.lock", tmux.socket_path()?);
     let _guard = lock(Path::new(&path))?;
-    let source = resolve(target, tmux, inside)?;
-    operation(&source, tmux)?;
+    let (source, tree) = resolve_with_tree(target, tmux, inside)?;
+    let (source, state) = clean(&source, tmux, tree)?;
+    operation(&source, tmux, &state)?;
     Ok(Outcome::Done)
 }
 
 /// Stash all floating panes of the target window.
 pub fn run_stash(target: Option<&str>, tmux: &dyn FloatMux) -> Result<Outcome> {
-    command(target, tmux, stash)
+    command(target, tmux, stash_with)
 }
 
 fn recorded(p: &FloatPane) -> bool {
@@ -227,8 +242,12 @@ fn attempt(errors: &mut Vec<String>, pane: &str, f: impl FnOnce() -> Result<()>)
 }
 
 /// Remove leftover dummies once and retain the detailed snapshots for dispatch.
-fn clean(source: &Source, tmux: &dyn FloatMux) -> Result<(Source, StashState)> {
-    let mut stash = stash_state(tmux, &source.window)?;
+fn clean(
+    source: &Source,
+    tmux: &dyn FloatMux,
+    tree: crate::mux::Tree,
+) -> Result<(Source, StashState)> {
+    let mut stash = stash_state(tree, &source.window)?;
     let mut state = source.state.clone();
     for window in &stash.windows {
         let mut snapshot = tmux.float_window(window)?;
@@ -240,10 +259,22 @@ fn clean(source: &Source, tmux: &dyn FloatMux) -> Result<(Source, StashState)> {
             }
         }
         if removed {
+            // Removing the last dummy can destroy its window and session.
+            // Keep the model current even when there are no panes to restore.
+            stash.tree = tmux.tree()?;
+            if stash.tree.find_window(window).is_none() {
+                continue;
+            }
             snapshot = tmux.float_window(window)?;
         }
         stash.snapshots.push((window.clone(), snapshot));
     }
+    stash
+        .windows
+        .retain(|id| stash.tree.find_window(id).is_some());
+    stash.session = stash
+        .session
+        .filter(|id| stash.tree.find_session(id).is_some());
     let mut removed = false;
     for pane in &state.panes {
         if pane.title == "pane-mux-dummy" {
@@ -279,8 +310,9 @@ fn move_float(tmux: &dyn FloatMux, pane: &str, window: &str, g: FloatGeometry) -
     result
 }
 
+#[cfg(test)]
 fn stash(source: &Source, tmux: &dyn FloatMux) -> Result<()> {
-    let (source, state) = clean(source, tmux)?;
+    let (source, state) = clean(source, tmux, tmux.tree()?)?;
     stash_with(&source, tmux, &state)
 }
 
@@ -326,11 +358,12 @@ fn stash_with(source: &Source, tmux: &dyn FloatMux, state: &StashState) -> Resul
 
 /// Restore all stashed panes for the target window.
 pub fn run_unstash(target: Option<&str>, tmux: &dyn FloatMux) -> Result<Outcome> {
-    command(target, tmux, unstash)
+    command(target, tmux, unstash_with)
 }
 
+#[cfg(test)]
 fn unstash(source: &Source, tmux: &dyn FloatMux) -> Result<()> {
-    let (source, state) = clean(source, tmux)?;
+    let (source, state) = clean(source, tmux, tmux.tree()?)?;
     unstash_with(&source, tmux, &state)
 }
 
@@ -397,15 +430,20 @@ fn unstash_with(source: &Source, tmux: &dyn FloatMux, stash: &StashState) -> Res
 
 /// Stash when any floats exist (including hidden by zoom), otherwise unstash.
 pub fn run_toggle(target: Option<&str>, tmux: &dyn FloatMux) -> Result<Outcome> {
-    command(target, tmux, toggle)
+    command(target, tmux, toggle_with)
 }
 
+#[cfg(test)]
 fn toggle(source: &Source, tmux: &dyn FloatMux) -> Result<()> {
-    let (source, state) = clean(source, tmux)?;
+    let (source, state) = clean(source, tmux, tmux.tree()?)?;
+    toggle_with(&source, tmux, &state)
+}
+
+fn toggle_with(source: &Source, tmux: &dyn FloatMux, state: &StashState) -> Result<()> {
     if source.state.panes.iter().any(|p| p.floating) {
-        stash_with(&source, tmux, &state)
+        stash_with(source, tmux, state)
     } else {
-        unstash_with(&source, tmux, &state)
+        unstash_with(source, tmux, state)
     }
 }
 
@@ -414,7 +452,7 @@ mod tests {
     use super::*;
 
     fn find_stash(tmux: &dyn FloatMux, source: &str) -> Result<(Option<String>, Option<String>)> {
-        let state = stash_state(tmux, source)?;
+        let state = stash_state(tmux.tree()?, source)?;
         Ok((state.session, state.windows.into_iter().next()))
     }
 
@@ -488,6 +526,24 @@ mod tests {
             "{calls:#?}"
         );
         assert_eq!(fake.float_window("@0").unwrap().panes.len(), 3);
+    }
+
+    #[test]
+    fn command_reuses_resolution_tree_without_caching_across_actions() {
+        let fake = FakeTmux::new(sample_tree(&["work"]));
+        let before = fake.calls().len();
+        run_toggle(Some("%0"), &fake).unwrap();
+        assert_eq!(
+            fake.calls()[before..]
+                .iter()
+                .filter(|call| *call == "tree")
+                .count(),
+            1
+        );
+        // A second action must still observe externally created stash state.
+        let window = create_stash(&fake, &source(&fake), None).unwrap();
+        run_toggle(Some("%0"), &fake).unwrap();
+        assert!(!window_exists(&fake, &window).unwrap());
     }
 
     #[test]
@@ -865,6 +921,34 @@ mod tests {
             assert!(!source(&fake).state.zoomed);
             assert_eq!(source(&fake).state.panes.len(), 3);
         }
+    }
+
+    fn cleanup_dummy_only_stash(keep_placeholder: bool) {
+        for operation in [unstash, toggle] {
+            let fake = FakeTmux::new(sample_tree(&["work"]));
+            let window = create_stash(&fake, &source(&fake), None).unwrap();
+            let placeholder = fake.float_window(&window).unwrap().panes[0].id.clone();
+            fake.new_dummy_float(&window, "20", "10", None, None)
+                .unwrap();
+            if !keep_placeholder {
+                fake.kill_pane(&placeholder).unwrap();
+            }
+            operation(&source(&fake), &fake).unwrap();
+            let tree = fake.tree().unwrap();
+            assert!(tree.find_window(&window).is_none());
+            assert!(!tree.sessions.iter().any(|s| s.name == "pmux"));
+            assert_eq!(fake.float_window("@0").unwrap().panes.len(), 1);
+        }
+    }
+
+    #[test]
+    fn dummy_cleanup_removes_stash_with_only_placeholder_remaining() {
+        cleanup_dummy_only_stash(true);
+    }
+
+    #[test]
+    fn dummy_cleanup_accepts_stash_destroyed_with_last_dummy() {
+        cleanup_dummy_only_stash(false);
     }
 
     #[test]
