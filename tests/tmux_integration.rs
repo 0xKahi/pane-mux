@@ -10,8 +10,37 @@ use std::{
 
 use pane_mux::{
     mux::Mux,
-    tmux::{FloatMux, TmuxCli},
+    tmux::{FloatMux, OptionScope, TmuxCli},
 };
+
+#[test]
+fn capture_invalid_utf8_renders_replacement_characters() {
+    use ansi_to_tui::IntoText;
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    // A child test process isolates PATH from tests running concurrently.
+    if std::env::var_os("PANE_MUX_CAPTURE_STUB").is_some() {
+        let capture = TmuxCli::default().capture("%0").unwrap();
+        assert_eq!(capture, "before\u{fffd}after\n");
+        let rendered = capture.into_text().unwrap();
+        assert_eq!(rendered.lines[0].spans[0].content, "before\u{fffd}after");
+    } else {
+        let dir = TempDir::new();
+        dir.write("tmux", "#!/bin/sh\nprintf 'before\\377after\\n'\n");
+        std::fs::set_permissions(dir.0.join("tmux"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "capture_invalid_utf8_renders_replacement_characters",
+                "--nocapture",
+            ])
+            .env("PANE_MUX_CAPTURE_STUB", "1")
+            .env("PATH", &dir.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
 
 struct ServerGuard;
 
@@ -86,12 +115,49 @@ fn private_server_tree_capture_and_mutations() {
     let window = client
         .new_window(&session, Some("name with spaces"))
         .unwrap();
+    for (scope, target) in [
+        (OptionScope::Session, session.as_str()),
+        (OptionScope::Window, window.as_str()),
+    ] {
+        client
+            .set_options(
+                scope,
+                target,
+                &[
+                    ("@pmux_test_one", "value with spaces; literal"),
+                    ("@pmux_test_two", "second"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .option(scope.as_str(), target, "@pmux_test_one")
+                .unwrap(),
+            "value with spaces; literal"
+        );
+        assert_eq!(
+            client
+                .option(scope.as_str(), target, "@pmux_test_two")
+                .unwrap(),
+            "second"
+        );
+    }
     let tree = client.tree().unwrap();
     assert_eq!(tree.sessions.len(), 2);
     let work = tree.sessions.iter().find(|s| s.id == session).unwrap();
     assert_eq!(work.last_attached, 0);
     let logs = work.windows.iter().find(|w| w.id == window).unwrap();
     assert_eq!(logs.name, "name with spaces");
+    // tmux 3.8 rejects control characters rather than escaping them.
+    let tab_error = client.rename_window(&window, "tab\tname").unwrap_err();
+    assert!(
+        tab_error.to_string().contains("invalid window name"),
+        "{tab_error:#}"
+    );
+    assert_eq!(
+        client.tree().unwrap().find_window(&window).unwrap().1.name,
+        "name with spaces"
+    );
     let pane = &logs.panes[0].id;
     // Verify the command's pre-terminal path against the private server.
     let options =

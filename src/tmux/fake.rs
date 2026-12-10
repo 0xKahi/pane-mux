@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use crate::mux::{BackendKind, Current, Level, Mux, Pane, Session, Target, Tree, Window};
 
 use super::{
-    FloatMux,
+    FloatMux, OptionScope,
     model::{FloatGeometry, FloatPane},
 };
 
@@ -154,6 +154,21 @@ impl FakeTmux {
             bail!(message);
         }
         Ok(())
+    }
+
+    fn apply_option(&self, scope: &str, target: &str, name: &str, value: &str) {
+        if scope == "-p" {
+            self.details
+                .borrow_mut()
+                .entry(target.into())
+                .or_default()
+                .options
+                .insert(name.into(), value.into());
+        } else {
+            self.options
+                .borrow_mut()
+                .insert((scope.into(), target.into(), name.into()), value.into());
+        }
     }
 
     fn fresh_id(&self, prefix: &str) -> String {
@@ -457,17 +472,30 @@ impl FloatMux for FakeTmux {
 
     fn set_option(&self, scope: &str, target: &str, name: &str, value: &str) -> Result<()> {
         self.record(format!("set-option {scope} {target} {name} {value}"))?;
-        if scope == "-p" {
-            self.details
-                .borrow_mut()
-                .entry(target.into())
-                .or_default()
-                .options
-                .insert(name.into(), value.into());
-        } else {
-            self.options
-                .borrow_mut()
-                .insert((scope.into(), target.into(), name.into()), value.into());
+        self.apply_option(scope, target, name, value);
+        Ok(())
+    }
+
+    fn set_options(
+        &self,
+        scope: OptionScope,
+        target: &str,
+        options: &[(&str, &str)],
+    ) -> Result<()> {
+        if options.is_empty() {
+            return Ok(());
+        }
+        self.record(
+            options
+                .iter()
+                .map(|(name, value)| {
+                    format!("set-option {} {target} {name} {value}", scope.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join(" ; "),
+        )?;
+        for (name, value) in options {
+            self.apply_option(scope.as_str(), target, name, value);
         }
         Ok(())
     }

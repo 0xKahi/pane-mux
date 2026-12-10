@@ -9,9 +9,18 @@ use anyhow::{Context, Result, ensure};
 
 use super::Outcome;
 use crate::tmux::{
-    FloatMux,
+    FloatMux, OptionScope,
     model::{FloatGeometry, FloatPane, FloatWindow},
 };
+
+const X: &str = "@pmux_x";
+const Y: &str = "@pmux_y";
+const WIDTH: &str = "@pmux_w";
+const HEIGHT: &str = "@pmux_h";
+const Z: &str = "@pmux_z";
+const WINDOW_WIDTH: &str = "@pmux_win_w";
+const WINDOW_HEIGHT: &str = "@pmux_win_h";
+const ACTIVE: &str = "@pmux_active";
 
 impl FloatGeometry {
     /// Convert inner tmux coordinates to border-inclusive command flags.
@@ -68,7 +77,7 @@ fn resolve(target: Option<&str>, tmux: &dyn FloatMux, inside: bool) -> Result<So
     let tree = tmux.tree()?;
     let (session, window, _) = tree.find_pane(&pane).context("target window not found")?;
     ensure!(
-        session.name != "pmux" || tmux.option("-w", &window.id, "@pmux_source")?.is_empty(),
+        session.name != "pmux" || window.stash_source.is_none(),
         "float commands cannot target a stash window"
     );
     Ok(Source {
@@ -78,22 +87,32 @@ fn resolve(target: Option<&str>, tmux: &dyn FloatMux, inside: bool) -> Result<So
     })
 }
 
-/// Return the owned stash session and matching window, rejecting a name collision.
-fn find_stash(tmux: &dyn FloatMux, source: &str) -> Result<(Option<String>, Option<String>)> {
+/// Stash ownership and matching windows from one model snapshot.
+struct StashState {
+    session: Option<String>,
+    windows: Vec<String>,
+    tree: crate::mux::Tree,
+    snapshots: Vec<(String, FloatWindow)>,
+}
+
+fn stash_state(tmux: &dyn FloatMux, source: &str) -> Result<StashState> {
     let tree = tmux.tree()?;
-    let Some(session) = tree.sessions.iter().find(|s| s.name == "pmux") else {
-        return Ok((None, None));
-    };
-    ensure!(
-        tmux.option("session", &session.id, "@pmux_stash")? == "1",
-        "session pmux is not a pane-mux stash"
-    );
-    for w in &session.windows {
-        if tmux.option("-w", &w.id, "@pmux_source")? == source {
-            return Ok((Some(session.id.clone()), Some(w.id.clone())));
-        }
+    let session = tree.sessions.iter().find(|s| s.name == "pmux");
+    if let Some(session) = session {
+        ensure!(session.stash, "session pmux is not a pane-mux stash");
     }
-    Ok((Some(session.id.clone()), None))
+    let windows = session
+        .into_iter()
+        .flat_map(|s| &s.windows)
+        .filter(|w| w.stash_source.as_deref() == Some(source))
+        .map(|w| w.id.clone())
+        .collect();
+    Ok(StashState {
+        session: session.map(|s| s.id.clone()),
+        windows,
+        tree,
+        snapshots: Vec::new(),
+    })
 }
 
 fn create_stash(tmux: &dyn FloatMux, source: &Source, session: Option<&str>) -> Result<String> {
@@ -142,7 +161,7 @@ pub fn run_stash(target: Option<&str>, tmux: &dyn FloatMux) -> Result<Outcome> {
 }
 
 fn recorded(p: &FloatPane) -> bool {
-    p.options.contains_key("@pmux_w")
+    p.options.contains_key(WIDTH)
 }
 
 fn number(p: &FloatPane, key: &str) -> Result<i32> {
@@ -155,12 +174,12 @@ fn number(p: &FloatPane, key: &str) -> Result<i32> {
 
 fn stored(p: &FloatPane, size: Option<(i32, i32)>) -> Result<FloatGeometry> {
     let g = FloatGeometry {
-        x: number(p, "@pmux_x")?,
-        y: number(p, "@pmux_y")?,
-        width: number(p, "@pmux_w")?,
-        height: number(p, "@pmux_h")?,
+        x: number(p, X)?,
+        y: number(p, Y)?,
+        width: number(p, WIDTH)?,
+        height: number(p, HEIGHT)?,
     };
-    let old = (number(p, "@pmux_win_w")?, number(p, "@pmux_win_h")?);
+    let old = (number(p, WINDOW_WIDTH)?, number(p, WINDOW_HEIGHT)?);
     ensure!(
         old.0 > 0 && old.1 > 0,
         "invalid stored window size for {}",
@@ -174,35 +193,22 @@ fn stored(p: &FloatPane, size: Option<(i32, i32)>) -> Result<FloatGeometry> {
 
 fn save(tmux: &dyn FloatMux, p: &FloatPane, source: &Source) -> Result<()> {
     let g = FloatGeometry::capture(p);
-    for (key, value) in [
-        ("@pmux_x", g.x),
-        ("@pmux_y", g.y),
-        ("@pmux_w", g.width),
-        ("@pmux_h", g.height),
-        ("@pmux_z", p.z),
-        ("@pmux_win_w", source.state.width),
-        ("@pmux_win_h", source.state.height),
-        ("@pmux_active", i32::from(p.active)),
-    ] {
-        tmux.set_option("-p", &p.id, key, &value.to_string())?;
-    }
-    Ok(())
-}
-
-fn stash_windows(tmux: &dyn FloatMux, source: &str) -> Result<(Option<String>, Vec<String>)> {
-    let (session, _) = find_stash(tmux, source)?;
-    let mut windows = Vec::new();
-    if let Some(id) = &session {
-        let tree = tmux.tree()?;
-        if let Some(s) = tree.sessions.iter().find(|s| &s.id == id) {
-            for w in &s.windows {
-                if tmux.option("-w", &w.id, "@pmux_source")? == source {
-                    windows.push(w.id.clone());
-                }
-            }
-        }
-    }
-    Ok((session, windows))
+    let values = [
+        (X, g.x),
+        (Y, g.y),
+        (WIDTH, g.width),
+        (HEIGHT, g.height),
+        (Z, p.z),
+        (WINDOW_WIDTH, source.state.width),
+        (WINDOW_HEIGHT, source.state.height),
+        (ACTIVE, i32::from(p.active)),
+    ]
+    .map(|(key, value)| (key, value.to_string()));
+    let options: Vec<_> = values
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    tmux.set_options(OptionScope::Pane, &p.id, &options)
 }
 
 fn failures(errors: Vec<String>) -> Result<()> {
@@ -220,26 +226,42 @@ fn attempt(errors: &mut Vec<String>, pane: &str, f: impl FnOnce() -> Result<()>)
     }
 }
 
-fn window_exists(tmux: &dyn FloatMux, window: &str) -> Result<bool> {
-    Ok(tmux.tree()?.find_window(window).is_some())
-}
-
-/// Refresh after cleanup: dummies must not influence toggle or geometry capture.
-fn clean(source: &Source, tmux: &dyn FloatMux) -> Result<Source> {
-    let (_, mut windows) = stash_windows(tmux, &source.window)?;
-    windows.push(source.window.clone());
-    for window in windows {
-        for pane in tmux.float_window(&window)?.panes {
+/// Remove leftover dummies once and retain the detailed snapshots for dispatch.
+fn clean(source: &Source, tmux: &dyn FloatMux) -> Result<(Source, StashState)> {
+    let mut stash = stash_state(tmux, &source.window)?;
+    let mut state = source.state.clone();
+    for window in &stash.windows {
+        let mut snapshot = tmux.float_window(window)?;
+        let mut removed = false;
+        for pane in &snapshot.panes {
             if pane.title == "pane-mux-dummy" {
                 tmux.kill_pane(&pane.id)?;
+                removed = true;
             }
         }
+        if removed {
+            snapshot = tmux.float_window(window)?;
+        }
+        stash.snapshots.push((window.clone(), snapshot));
     }
-    Ok(Source {
-        window: source.window.clone(),
-        name: source.name.clone(),
-        state: tmux.float_window(&source.window)?,
-    })
+    let mut removed = false;
+    for pane in &state.panes {
+        if pane.title == "pane-mux-dummy" {
+            tmux.kill_pane(&pane.id)?;
+            removed = true;
+        }
+    }
+    if removed {
+        state = tmux.float_window(&source.window)?;
+    }
+    Ok((
+        Source {
+            window: source.window.clone(),
+            name: source.name.clone(),
+            state,
+        },
+        stash,
+    ))
 }
 
 fn move_float(tmux: &dyn FloatMux, pane: &str, window: &str, g: FloatGeometry) -> Result<()> {
@@ -258,8 +280,12 @@ fn move_float(tmux: &dyn FloatMux, pane: &str, window: &str, g: FloatGeometry) -
 }
 
 fn stash(source: &Source, tmux: &dyn FloatMux) -> Result<()> {
-    let source = clean(source, tmux)?;
-    let (session, windows) = stash_windows(tmux, &source.window)?;
+    let (source, state) = clean(source, tmux)?;
+    stash_with(&source, tmux, &state)
+}
+
+fn stash_with(source: &Source, tmux: &dyn FloatMux, state: &StashState) -> Result<()> {
+    let windows = &state.windows;
     let mut floats: Vec<_> = source.state.panes.iter().filter(|p| p.floating).collect();
     floats.sort_by_key(|p| std::cmp::Reverse(p.z));
     if floats.is_empty() {
@@ -267,12 +293,12 @@ fn stash(source: &Source, tmux: &dyn FloatMux) -> Result<()> {
     }
     let window = match windows.first() {
         Some(w) => w.clone(),
-        None => create_stash(tmux, &source, session.as_deref())?,
+        None => create_stash(tmux, source, state.session.as_deref())?,
     };
     let mut width = source.state.width;
     let mut height = source.state.height;
-    for old in &windows {
-        for p in tmux.float_window(old)?.panes.iter().filter(|p| recorded(p)) {
+    for (_, snapshot) in &state.snapshots {
+        for p in snapshot.panes.iter().filter(|p| recorded(p)) {
             let g = stored(p, None)?;
             width = width.max(g.x.saturating_add(g.width));
             height = height.max(g.y.saturating_add(g.height));
@@ -282,7 +308,7 @@ fn stash(source: &Source, tmux: &dyn FloatMux) -> Result<()> {
     let mut errors = Vec::new();
     for p in floats {
         attempt(&mut errors, &p.id, || {
-            save(tmux, p, &source)?;
+            save(tmux, p, source)?;
             move_float(tmux, &p.id, &window, FloatGeometry::capture(p))
         });
     }
@@ -304,51 +330,63 @@ pub fn run_unstash(target: Option<&str>, tmux: &dyn FloatMux) -> Result<Outcome>
 }
 
 fn unstash(source: &Source, tmux: &dyn FloatMux) -> Result<()> {
-    let source = clean(source, tmux)?;
-    let (_, windows) = stash_windows(tmux, &source.window)?;
-    let mut panes = Vec::new();
-    for window in &windows {
-        panes.extend(
-            tmux.float_window(window)?
-                .panes
-                .into_iter()
-                .filter(|p| p.floating),
-        );
+    let (source, state) = clean(source, tmux)?;
+    unstash_with(&source, tmux, &state)
+}
+
+/// Unzoom the tiled anchor before restoring floats; otherwise reuse its snapshot.
+fn untile_zoom(source: &Source, tmux: &dyn FloatMux) -> Result<FloatWindow> {
+    if !source.state.zoomed {
+        return Ok(source.state.clone());
     }
-    if source.state.zoomed {
-        let target = source
-            .state
-            .panes
-            .iter()
-            .find(|p| p.active && !p.floating)
-            .context("no zoomed tiled pane")?;
-        tmux.toggle_zoom(&target.id)?;
-    }
-    let state = tmux.float_window(&source.window)?;
+    let target = source
+        .state
+        .panes
+        .iter()
+        .find(|p| p.active && !p.floating)
+        .context("no zoomed tiled pane")?;
+    tmux.toggle_zoom(&target.id)?;
+    tmux.float_window(&source.window)
+}
+
+fn unstash_with(source: &Source, tmux: &dyn FloatMux, stash: &StashState) -> Result<()> {
+    let mut panes: Vec<_> = stash
+        .snapshots
+        .iter()
+        .flat_map(|(_, w)| &w.panes)
+        .filter(|p| p.floating)
+        .cloned()
+        .collect();
+    let state = untile_zoom(source, tmux)?;
     ensure!(
         state.width >= 3 && state.height >= 3,
         "source window is too small for floats"
     );
-    panes.sort_by_key(|p| std::cmp::Reverse(number(p, "@pmux_z").unwrap_or(p.z)));
+    panes.sort_by_key(|p| std::cmp::Reverse(number(p, Z).unwrap_or(p.z)));
     let empty = panes.is_empty();
     let mut errors = Vec::new();
     for p in panes {
         attempt(&mut errors, &p.id, || {
             let g = stored(&p, Some((state.width, state.height)))?;
             move_float(tmux, &p.id, &source.window, g)?;
-            if p.options.get("@pmux_active").is_some_and(|v| v == "1") {
+            if p.options.get(ACTIVE).is_some_and(|v| v == "1") {
                 tmux.select_pane(&p.id)?;
             }
             Ok(())
         });
     }
-    for window in windows {
-        if !window_exists(tmux, &window)? {
-            continue;
-        }
-        let state = tmux.float_window(&window)?;
-        if !state.panes.iter().any(|p| p.floating) && state.panes.iter().any(|p| !p.floating) {
-            tmux.kill_window(&window)?;
+    // Moves can close a whole window. Refresh once, not once per stash.
+    let tree = if empty {
+        stash.tree.clone()
+    } else {
+        tmux.tree()?
+    };
+    for id in &stash.windows {
+        if let Some((_, window)) = tree.find_window(id)
+            && !window.panes.iter().any(|p| p.floating)
+            && !window.panes.is_empty()
+        {
+            tmux.kill_window(id)?;
         }
     }
     if empty {
@@ -363,17 +401,26 @@ pub fn run_toggle(target: Option<&str>, tmux: &dyn FloatMux) -> Result<Outcome> 
 }
 
 fn toggle(source: &Source, tmux: &dyn FloatMux) -> Result<()> {
-    let source = clean(source, tmux)?;
+    let (source, state) = clean(source, tmux)?;
     if source.state.panes.iter().any(|p| p.floating) {
-        stash(&source, tmux)
+        stash_with(&source, tmux, &state)
     } else {
-        unstash(&source, tmux)
+        unstash_with(&source, tmux, &state)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_stash(tmux: &dyn FloatMux, source: &str) -> Result<(Option<String>, Option<String>)> {
+        let state = stash_state(tmux, source)?;
+        Ok((state.session, state.windows.into_iter().next()))
+    }
+
+    fn window_exists(tmux: &dyn FloatMux, window: &str) -> Result<bool> {
+        Ok(tmux.tree()?.find_window(window).is_some())
+    }
     use crate::{
         mux::{Current, Mux},
         tmux::{FakeTmux, sample_tree},
@@ -428,6 +475,37 @@ mod tests {
     }
 
     #[test]
+    fn toggle_restore_uses_at_most_ten_calls_and_no_option_queries() {
+        let fake = with_floats();
+        stash(&source(&fake), &fake).unwrap();
+        let source = source(&fake);
+        let before = fake.calls().len();
+        toggle(&source, &fake).unwrap();
+        let calls = &fake.calls()[before..];
+        assert!(calls.len() <= 10, "{calls:#?}");
+        assert!(
+            !calls.iter().any(|call| call.starts_with("show-options")),
+            "{calls:#?}"
+        );
+        assert_eq!(fake.float_window("@0").unwrap().panes.len(), 3);
+    }
+
+    #[test]
+    fn save_batches_all_eight_options_in_one_call() {
+        let fake = with_floats();
+        let source = source(&fake);
+        let pane = source.state.panes.iter().find(|p| p.floating).unwrap();
+        let before = fake.calls().len();
+        save(&fake, pane, &source).unwrap();
+        let calls = fake.calls();
+        assert_eq!(calls.len() - before, 1);
+        assert_eq!(calls[before].matches("set-option").count(), 8);
+        let saved = fake.float_window("@0").unwrap();
+        let saved = saved.panes.iter().find(|p| p.id == pane.id).unwrap();
+        assert_eq!(stored(saved, None).unwrap(), FloatGeometry::capture(pane));
+    }
+
+    #[test]
     fn stash_two_merge_empty_focus_zoom() {
         let fake = with_floats();
         let before = source(&fake);
@@ -442,10 +520,7 @@ mod tests {
         for p in state.panes.iter().filter(|p| p.floating) {
             let old = before.state.panes.iter().find(|o| o.id == p.id).unwrap();
             assert_eq!(FloatGeometry::capture(p), FloatGeometry::capture(old));
-            assert_eq!(
-                p.options["@pmux_active"],
-                if p.id == "%1" { "1" } else { "0" }
-            );
+            assert_eq!(p.options[ACTIVE], if p.id == "%1" { "1" } else { "0" });
         }
         let new = fake.new_window("$0", None).unwrap();
         let p = fake.float_window(&new).unwrap().panes[0].id.clone();
@@ -465,7 +540,7 @@ mod tests {
         stash(&source(&fake), &fake).unwrap();
         assert!(source(&fake).state.zoomed);
         assert_eq!(fake.float_window(&w).unwrap().panes.len(), 4);
-        assert_eq!(fake.option("-p", "%1", "@pmux_x").unwrap(), "119");
+        assert_eq!(fake.option("-p", "%1", X).unwrap(), "119");
         let empty = FakeTmux::new(sample_tree(&["work"]));
         stash(&source(&empty), &empty).unwrap();
         assert!(find_stash(&empty, "@0").unwrap().1.is_none());
@@ -784,7 +859,7 @@ mod tests {
             for p in before.panes.iter().filter(|p| p.floating) {
                 let moved = state.panes.iter().find(|r| r.id == p.id).unwrap();
                 assert_eq!(FloatGeometry::capture(p), FloatGeometry::capture(moved));
-                assert_eq!(moved.options["@pmux_z"], p.z.to_string());
+                assert_eq!(moved.options[Z], p.z.to_string());
             }
             toggle(&source(&fake), &fake).unwrap();
             assert!(!source(&fake).state.zoomed);

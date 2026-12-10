@@ -6,6 +6,6 @@ pub mod fake;
 pub mod format;
 pub mod model;
 
-pub use client::{FloatMux, TmuxCli, suppressed_pane};
+pub use client::{FloatMux, OptionScope, TmuxCli, suppressed_pane};
 #[cfg(test)]
 pub use fake::{FakeTmux, sample_tree};
