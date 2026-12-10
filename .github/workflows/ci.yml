@@ -21,11 +21,21 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Install tmux 3.8 (floating panes)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libevent-dev libncurses-dev bison
+          curl -fsSL https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz | tar xz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/tmux-3.8"
+          ./configure
+          make -j2
+          sudo make install
+          tmux -V
       - name: Format
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Test (including tmux integration)
-        run: PANE_MUX_TMUX_TESTS=1 cargo test --locked -- --test-threads=1
+      - name: Test
+        run: cargo test --locked
+      - name: tmux integration (needs tmux 3.8)
+        run: cargo test --locked --test tmux_integration -- --ignored --test-threads=1

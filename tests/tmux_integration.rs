@@ -1,5 +1,13 @@
 //! Opt-in tests use only a private tmux server, never the invoking server.
 
+mod common;
+
+use common::TempDir;
+use std::{
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
 use pane_mux::{
     mux::Mux,
     tmux::{FloatMux, TmuxCli},
@@ -14,31 +22,63 @@ impl Drop for ServerGuard {
     }
 }
 
-/// Query the private server, not an unrelated tmux binary/server version.
-fn supports_floating(client: &TmuxCli) -> bool {
-    let version = client
-        .run(&["display-message", "-p", "#{version}"])
-        .unwrap();
-    let (major, minor) = version
+fn poll(message: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{message}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn float_pane(
+    client: &TmuxCli,
+    window: &str,
+    g: pane_mux::tmux::model::FloatGeometry,
+    command: Option<&str>,
+) -> String {
+    let mut args = vec![
+        "new-pane".to_owned(),
+        "-d".into(),
+        "-t".into(),
+        window.into(),
+        "-x".into(),
+        g.width.to_string(),
+        "-y".into(),
+        g.height.to_string(),
+        "-X".into(),
+        g.x.to_string(),
+        "-Y".into(),
+        g.y.to_string(),
+        "-P".into(),
+        "-F".into(),
+        "#{pane_id}".into(),
+    ];
+    if let Some(command) = command {
+        args.push(command.to_owned());
+    }
+    client
+        .run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+        .unwrap()
         .trim()
-        .split_once('.')
-        .expect("tmux major.minor version");
-    let major: u32 = major.parse().expect("tmux major version");
-    // Release suffixes such as 3.8a do not change the capability boundary.
-    let minor: u32 = minor
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>()
-        .parse()
-        .expect("tmux minor version");
-    (major, minor) >= (3, 8)
+        .to_owned()
+}
+
+fn stash_window(client: &TmuxCli, source: &str) -> String {
+    let tree = client.tree().unwrap();
+    let stash = tree.sessions.iter().find(|s| s.name == "pmux").unwrap();
+    assert!(stash.stash);
+    stash
+        .windows
+        .iter()
+        .find(|w| w.stash_source.as_deref() == Some(source))
+        .unwrap()
+        .id
+        .clone()
 }
 
 #[test]
+#[ignore = "needs tmux 3.8 (private pane-mux-test server)"]
 fn private_server_tree_capture_and_mutations() {
-    if std::env::var("PANE_MUX_TMUX_TESTS").as_deref() != Ok("1") {
-        return;
-    }
     let client = TmuxCli::new(Some("pane-mux-test"));
     let _guard = ServerGuard;
     let session = client.new_session(Some("work")).unwrap();
@@ -110,13 +150,10 @@ fn private_server_tree_capture_and_mutations() {
     client.kill_window(&extra).unwrap();
     client.kill_session(&other).unwrap();
     assert_eq!(client.tree().unwrap().sessions.len(), 1);
-    let floating_supported = supports_floating(&client);
-    pane_moves(&client, &session, floating_supported);
-    if floating_supported {
-        floating_source_moves(&client, &session);
-        float_swap_regressions(&client, &session);
-        float_stash_round_trip(&client, &session);
-    }
+    pane_moves(&client, &session);
+    floating_source_moves(&client, &session);
+    float_swap_regressions(&client, &session);
+    float_stash_round_trip(&client, &session);
 }
 
 fn float_stash_round_trip(client: &TmuxCli, session: &str) {
@@ -139,27 +176,7 @@ fn float_stash_round_trip(client: &TmuxCli, session: &str) {
             height: 12,
         },
     ] {
-        let id = client
-            .run(&[
-                "new-pane",
-                "-d",
-                "-t",
-                &window,
-                "-x",
-                &g.width.to_string(),
-                "-y",
-                &g.height.to_string(),
-                "-X",
-                &g.x.to_string(),
-                "-Y",
-                &g.y.to_string(),
-                "-P",
-                "-F",
-                "#{pane_id}",
-            ])
-            .unwrap()
-            .trim()
-            .to_owned();
+        let id = float_pane(client, &window, g, None);
         originals.push((id, g));
     }
     client.select_pane(&originals[0].0).unwrap();
@@ -168,14 +185,8 @@ fn float_stash_round_trip(client: &TmuxCli, session: &str) {
     assert_eq!(client.float_window(&window).unwrap().panes.len(), 1);
     let tree = client.tree().unwrap();
     assert_eq!(tree.stash_counts().get(&window), Some(&2));
-    let stash = tree.sessions.iter().find(|s| s.name == "pmux").unwrap();
-    assert!(stash.stash);
-    let stash_window = stash
-        .windows
-        .iter()
-        .find(|w| client.option("-w", &w.id, "@pmux_source").unwrap() == window)
-        .unwrap();
-    let stashed = client.float_window(&stash_window.id).unwrap();
+    let stash_window = stash_window(client, &window);
+    let stashed = client.float_window(&stash_window).unwrap();
     assert_eq!(stashed.panes.len(), 3);
     assert_eq!(stashed.panes.iter().filter(|p| !p.floating).count(), 1);
     for (id, g) in &originals {
@@ -197,7 +208,7 @@ fn float_stash_round_trip(client: &TmuxCli, session: &str) {
         .run(&["send-keys", "-t", &tiled, "-X", "cancel"])
         .unwrap();
     // Stash resizing must not change the restore metadata.
-    client.resize_window(&stash_window.id, 100, 30).unwrap();
+    client.resize_window(&stash_window, 100, 30).unwrap();
     pane_mux::commands::float::run_unstash(Some(&tiled), client).unwrap();
     let after = client.float_window(&window).unwrap();
     for p in before.panes.iter().filter(|p| p.floating) {
@@ -227,39 +238,21 @@ fn float_stash_round_trip(client: &TmuxCli, session: &str) {
     }
 }
 
-/// Regression coverage is called only after checking the private server's version.
+/// Regression coverage for floating panes on tmux 3.8.
 fn float_swap_regressions(client: &TmuxCli, session: &str) {
     use pane_mux::commands::float::{run_stash, run_toggle, run_unstash};
     use pane_mux::tmux::model::FloatGeometry;
-    use std::{
-        fs,
-        thread::sleep,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-    };
+    use std::fs;
 
-    struct Logs(std::path::PathBuf);
-    impl Drop for Logs {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     fn quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
-    let logs = Logs(std::env::temp_dir().join(format!(
-            "pane-mux-winch-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-    fs::create_dir(&logs.0).unwrap();
+    let logs = TempDir::new();
     let logger = |name: &str| {
         let log = quote(logs.0.join(format!("{name}.log")).to_str().unwrap());
-        let ready = quote(logs.0.join(format!("{name}.ready")).to_str().unwrap());
+        let tick = quote(logs.0.join(format!("{name}.tick")).to_str().unwrap());
         let script = format!(
-            "trap {} WINCH; touch {ready}; while :; do sleep 1; done",
+            "trap {} WINCH; n=0; while :; do n=$((n+1)); echo $n > {tick}; sleep 0.02; done",
             quote(&format!("echo WINCH >> {log}"))
         );
         format!("exec sh -c {}", quote(&script))
@@ -272,41 +265,34 @@ fn float_swap_regressions(client: &TmuxCli, session: &str) {
     client
         .run(&["respawn-pane", "-k", "-t", &tiled, &logger("main")])
         .unwrap();
-    let float = client
-        .run(&[
-            "new-pane",
-            "-d",
-            "-t",
-            &window,
-            "-x",
-            "62",
-            "-y",
-            "17",
-            "-X",
-            "119",
-            "-Y",
-            "4",
-            "-P",
-            "-F",
-            "#{pane_id}",
-            &logger("float"),
-        ])
-        .unwrap()
-        .trim()
-        .to_owned();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !["main", "float"]
-        .iter()
-        .all(|name| logs.0.join(format!("{name}.ready")).exists())
-    {
-        assert!(
-            Instant::now() < deadline,
-            "SIGWINCH loggers failed to start"
-        );
-        sleep(Duration::from_millis(20));
-    }
-    // Settle setup signals before measuring only the stash/unstash round trip.
-    sleep(Duration::from_millis(1200));
+    let float = float_pane(
+        client,
+        &window,
+        FloatGeometry {
+            x: 119,
+            y: 4,
+            width: 62,
+            height: 17,
+        },
+        Some(&logger("float")),
+    );
+    let tick = |name: &str| {
+        fs::read_to_string(logs.0.join(format!("{name}.tick")))
+            .ok()
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    // Two shell iterations ensure deferred WINCH traps have run after sleep.
+    let settle = || {
+        let before = [tick("main"), tick("float")];
+        poll("SIGWINCH loggers did not advance", || {
+            ["main", "float"]
+                .iter()
+                .zip(before)
+                .all(|(name, n)| tick(name) >= n + 2)
+        });
+    };
+    settle();
     for name in ["main", "float"] {
         fs::write(logs.0.join(format!("{name}.log")), "").unwrap();
     }
@@ -319,7 +305,7 @@ fn float_swap_regressions(client: &TmuxCli, session: &str) {
         .unwrap();
     run_stash(Some(&tiled), client).unwrap();
     run_unstash(Some(&tiled), client).unwrap();
-    sleep(Duration::from_millis(1200));
+    settle();
     for name in ["main", "float"] {
         let text = fs::read_to_string(logs.0.join(format!("{name}.log"))).unwrap();
         assert!(
@@ -371,18 +357,7 @@ fn float_swap_regressions(client: &TmuxCli, session: &str) {
     assert!(after.zoomed);
     assert_eq!(after.panes.iter().find(|p| p.active).unwrap().id, tiled);
     assert!(!after.panes.iter().any(|p| p.id == float));
-    let stash_window = client
-        .tree()
-        .unwrap()
-        .sessions
-        .into_iter()
-        .find(|s| s.name == "pmux")
-        .unwrap()
-        .windows
-        .into_iter()
-        .find(|w| client.option("-w", &w.id, "@pmux_source").unwrap() == window)
-        .unwrap()
-        .id;
+    let stash_window = stash_window(client, &window);
     let stashed = client.float_window(&stash_window).unwrap();
     for original in &floats_before_zoom {
         let pane = stashed.panes.iter().find(|p| p.id == original.id).unwrap();
@@ -404,27 +379,17 @@ fn float_swap_regressions(client: &TmuxCli, session: &str) {
     client.kill_pane(&placeholder).unwrap();
     assert_eq!(client.tree().unwrap().stash_counts().get(&window), Some(&2));
     client.toggle_zoom(&tiled).unwrap();
-    let second = client
-        .run(&[
-            "new-pane",
-            "-d",
-            "-t",
-            &window,
-            "-x",
-            "42",
-            "-y",
-            "12",
-            "-X",
-            "20",
-            "-Y",
-            "10",
-            "-P",
-            "-F",
-            "#{pane_id}",
-        ])
-        .unwrap()
-        .trim()
-        .to_owned();
+    let second = float_pane(
+        client,
+        &window,
+        FloatGeometry {
+            x: 20,
+            y: 10,
+            width: 42,
+            height: 12,
+        },
+        None,
+    );
     let dummy_source = client
         .new_dummy_float(&window, "20", "10", None, None)
         .unwrap();
@@ -567,7 +532,7 @@ fn floating_source_moves(client: &TmuxCli, source_session: &str) {
     }
 }
 
-fn pane_moves(client: &TmuxCli, source_session: &str, floating_supported: bool) {
+fn pane_moves(client: &TmuxCli, source_session: &str) {
     use pane_mux::config::settings::{FloatingPaneConfig, FloatingPosition};
 
     // Keep a separate source window alive throughout detached moves.
@@ -677,25 +642,9 @@ fn pane_moves(client: &TmuxCli, source_session: &str, floating_supported: bool) 
         height: 30,
         position: FloatingPosition::BottomCentre,
     };
-    let result = client.float_pane_in_window(&pane, &destination, &floating);
-    if floating_supported {
-        result.unwrap();
-    } else {
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("tmux new-pane:"), "{error}");
-        // Unsupported floating fails before moving the source pane.
-        assert_eq!(client.resolve_pane(&pane).unwrap(), pane);
-        assert!(
-            client
-                .tree()
-                .unwrap()
-                .sessions
-                .iter()
-                .flat_map(|s| &s.windows)
-                .any(|w| w.id == new_window && w.panes.iter().any(|p| p.id == pane))
-        );
-        return;
-    }
+    client
+        .float_pane_in_window(&pane, &destination, &floating)
+        .unwrap();
     let tree = client.tree().unwrap();
     let windows = &tree
         .sessions
@@ -705,11 +654,8 @@ fn pane_moves(client: &TmuxCli, source_session: &str, floating_supported: bool) 
         .windows;
     assert!(!windows.iter().any(|w| w.id == new_window));
     let target = windows.iter().find(|w| w.id == destination).unwrap();
-    assert_eq!(
-        target.panes.iter().find(|p| p.id == pane).unwrap().floating,
-        floating_supported
-    );
-    if floating_supported {
+    assert!(target.panes.iter().find(|p| p.id == pane).unwrap().floating);
+    {
         let geometry = client
             .run(&[
                 "display-message",
