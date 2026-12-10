@@ -44,14 +44,21 @@ struct Created {
 const MIN_API_REVISION: u32 = 18;
 const CAPTURE_BUDGET: u32 = 131_072;
 
+#[derive(Default)]
+struct SnapshotCache {
+    tree: Option<Tree>,
+    non_terminal_blocks: std::collections::HashSet<String>,
+}
+
 pub struct RexCli {
     runner: Box<dyn Runner>,
     server: Option<String>,
     block: Option<String>,
     app_client: Option<String>,
     history_path: Option<PathBuf>,
+    history_cache: RefCell<Box<history::Cache>>,
     endpoint: RefCell<Option<String>>,
-    last_tree: RefCell<Option<Tree>>,
+    snapshot_cache: RefCell<Box<SnapshotCache>>,
     // Boxed to keep `Backend::Rex` small enough for clippy::large_enum_variant.
     last_current: RefCell<Option<Box<Current>>>,
     self_owner: RefCell<Option<String>>,
@@ -78,15 +85,16 @@ impl RexCli {
             block: block.filter(|value| !value.trim().is_empty()),
             app_client: None,
             history_path: None,
+            history_cache: RefCell::default(),
             endpoint: RefCell::default(),
-            last_tree: RefCell::default(),
+            snapshot_cache: RefCell::default(),
             last_current: RefCell::default(),
             self_owner: RefCell::default(),
         }
     }
 
     pub fn run(&self, args: &[&str], env_remove: &[&str]) -> Result<String> {
-        let mut argv = vec!["--autostart=false"];
+        let mut argv = vec!["--autostart=false", "--timeout", "5s"];
         if let Some(server) = &self.server {
             argv.extend(["-S", server]);
         }
@@ -97,6 +105,9 @@ impl RexCli {
                 bail!("`rex` command not found on PATH")
             }
             Err(RunnerError::Spawn(err)) => Err(err).context("could not run `rex`"),
+            Err(RunnerError::Timeout(timeout)) => {
+                bail!("rex timed out after {}s", timeout.as_secs_f64())
+            }
             Err(RunnerError::Exit(stderr)) => {
                 let message = stderr.trim();
                 if message.starts_with("Error: no Rex server is running")
@@ -136,6 +147,7 @@ impl RexCli {
 
     pub fn with_history_path(mut self, path: PathBuf) -> Self {
         self.history_path = Some(path);
+        self.history_cache = RefCell::default();
         self
     }
 
@@ -166,7 +178,7 @@ impl RexCli {
     // The picker already fetches a tree before issuing operations. Refresh only
     // on a cache miss so looking up a window or block normally costs no spawn.
     fn lookup<T>(&self, find: impl Fn(&Tree) -> Option<T>) -> Result<Option<T>> {
-        if let Some(found) = self.last_tree.borrow().as_ref().and_then(&find) {
+        if let Some(found) = self.snapshot_cache.borrow().tree.as_ref().and_then(&find) {
             return Ok(Some(found));
         }
         Ok(find(&self.tree()?))
@@ -348,9 +360,11 @@ impl RexCli {
             .history_path
             .as_deref()
             .zip(self.server.as_deref().or(endpoint.as_deref()))
-            && let Err(err) = history::record(path, server, left.as_deref(), &id)
         {
-            eprintln!("pane-mux: could not save Rex recency: {err:#}");
+            match history::record(path, server, left.as_deref(), &id) {
+                Ok(history) => self.history_cache.borrow_mut().replace(history),
+                Err(err) => eprintln!("pane-mux: could not save Rex recency: {err:#}"),
+            }
         }
         Ok(hint)
     }
@@ -451,14 +465,18 @@ impl Mux for RexCli {
     fn tree(&self) -> Result<Tree> {
         let snapshot: Snapshot =
             self.json(&["do", "-e", SCRIPT, "--json"], UNSCOPED, "snapshot")?;
+        let non_terminal_blocks = snapshot.non_terminal_blocks();
         let (mut tree, self_block) = snapshot.into_tree(self.block.as_deref());
         let endpoint = self.endpoint.borrow();
-        history::rank(
+        self.history_cache.borrow_mut().rank(
             &mut tree,
             self.history_path.as_deref(),
             self.server.as_deref().or(endpoint.as_deref()),
         );
-        self.last_tree.replace(Some(tree.clone()));
+        self.snapshot_cache.replace(Box::new(SnapshotCache {
+            tree: Some(tree.clone()),
+            non_terminal_blocks,
+        }));
         let (current, owner) = self_block
             .map(|block| (Some(Box::new(block.current)), block.owner))
             .unwrap_or_default();
@@ -469,6 +487,14 @@ impl Mux for RexCli {
 
     fn capture(&self, pane_id: &str) -> Result<String> {
         let location = self.locate_pane(pane_id)?;
+        if self
+            .snapshot_cache
+            .borrow()
+            .non_terminal_blocks
+            .contains(pane_id)
+        {
+            return Ok("This block has no terminal preview".into());
+        }
         let args = json!({
             "session_id": location.session_id,
             "block_id": pane_id,
@@ -499,7 +525,7 @@ impl Mux for RexCli {
         if self.block.is_none() {
             return Ok(None);
         }
-        if self.last_tree.borrow().is_none() {
+        if self.snapshot_cache.borrow().tree.is_none() {
             self.tree()?;
         }
         Ok(self.last_current.borrow().as_deref().cloned())
@@ -686,13 +712,21 @@ mod tests {
     use super::*;
     use crate::rex::{FixtureCall, FixtureRunner};
 
-    const WHOAMI: &[&str] = &["--autostart=false", "whoami", "--json"];
+    const WHOAMI: &[&str] = &["--autostart=false", "--timeout", "5s", "whoami", "--json"];
 
     #[test]
     fn check_api_revision_accepts_supported_server() {
         let runner = FixtureRunner::default();
         let server = "unix:///tmp/pane-mux-fixture.sock";
-        let args = ["--autostart=false", "-S", server, "whoami", "--json"];
+        let args = [
+            "--autostart=false",
+            "--timeout",
+            "5s",
+            "-S",
+            server,
+            "whoami",
+            "--json",
+        ];
         runner.reply(
             &args,
             Ok(r#"{"api_revision":18,"endpoint":"unix:///tmp/rex-test/server.sock"}"#.into()),
@@ -729,6 +763,10 @@ mod tests {
         let unreachable = include_str!("fixtures/core_unreachable.txt");
         for (input, expected) in [
             (
+                RunnerError::Timeout(Duration::from_secs(6)),
+                "rex timed out after 6s".into(),
+            ),
+            (
                 RunnerError::Spawn(io::Error::from(ErrorKind::NotFound)),
                 "`rex` command not found on PATH".into(),
             ),
@@ -758,12 +796,19 @@ mod tests {
     #[test]
     fn forwards_environment_removals() {
         let runner = FixtureRunner::default();
-        let args = ["--autostart=false", "do", "-e", "return 1"];
+        let args = [
+            "--autostart=false",
+            "--timeout",
+            "5s",
+            "do",
+            "-e",
+            "return 1",
+        ];
         runner.reply(&args, Ok("1\n".into()));
         let client = RexCli::with_runner(None, None, runner.clone());
         assert_eq!(
             client
-                .run(&args[1..], &["REX_SESSION", "REX_BLOCK"])
+                .run(&args[3..], &["REX_SESSION", "REX_BLOCK"])
                 .unwrap(),
             "1\n"
         );
@@ -774,6 +819,65 @@ mod tests {
                 env_remove: vec!["REX_SESSION".into(), "REX_BLOCK".into()],
             }]
         );
+    }
+
+    #[test]
+    fn history_is_read_once_across_refreshes_and_updated_after_switch() {
+        let temp = crate::rex::tests::TempPath::new();
+        let path = temp.0.clone();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"server":["s","t"]}"#).unwrap();
+        let runner = FixtureRunner::default();
+        let client = RexCli::with_runner(Some("server".into()), None, runner.clone())
+            .with_history_path(path.clone())
+            .with_app_client("app".into());
+        let snapshot = r#"{"sessions":[{"session_id":"s"},{"session_id":"t"}]}"#;
+        let args = [
+            "--autostart=false",
+            "--timeout",
+            "5s",
+            "-S",
+            "server",
+            "do",
+            "-e",
+            SCRIPT,
+            "--json",
+        ];
+        for _ in 0..4 {
+            runner.reply(&args, Ok(snapshot.into()));
+        }
+        let rank = |tree: Tree| {
+            tree.sessions
+                .iter()
+                .map(|s| s.last_attached)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rank(client.tree().unwrap()), [2, 1]);
+        std::fs::write(&path, br#"{"server":["t","s"],"other":["keep"]}"#).unwrap();
+        assert_eq!(rank(client.tree().unwrap()), [2, 1]);
+        assert_eq!(rank(client.tree().unwrap()), [2, 1]);
+        assert_eq!(client.history_cache.borrow().reads, 1);
+        runner.reply(
+            &[
+                "--autostart=false",
+                "--timeout",
+                "5s",
+                "-S",
+                "server",
+                "-C",
+                "app",
+                "do",
+                "session.select",
+                "session_id=t",
+                "--json",
+            ],
+            Ok("null".into()),
+        );
+        client.switch("t").unwrap();
+        assert_eq!(rank(client.tree().unwrap()), [1, 2]);
+        assert_eq!(client.history_cache.borrow().reads, 1);
+        let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(stored["other"], json!(["keep"]));
     }
 
     #[test]

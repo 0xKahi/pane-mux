@@ -27,11 +27,15 @@ local function terminal(method, call_args)
     return reply
 end
 
-local rows = terminal("size", {}).rows
-local first = terminal("format", {format = "vt", trim = true, max_bytes = budget})
+local first = terminal("format", {
+    format = "vt", trim = true, max_bytes = budget,
+    area = {from = {tag = "active", x = 0, y = 0}},
+})
 if first.id == nil then
-    return {rows = rows, content = first.content or "", partial = false}
+    -- Already the visible screen: no size call or row trimming is needed.
+    return {rows = 0, content = first.content or "", partial = false}
 end
+local rows = terminal("size", {}).rows
 
 -- `total` and `offset` count raw bytes, but `max_bytes` counts JSON-encoded
 -- bytes (ESC becomes `\u001b`), so one read can stop short of the end. Keep

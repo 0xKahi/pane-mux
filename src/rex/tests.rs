@@ -44,7 +44,7 @@ fn setup(snapshot: &str, block: Option<&str>) -> (RexCli, FixtureRunner) {
 }
 
 fn reply(r: &FixtureRunner, args: &[&str], result: Result<&str, &str>) {
-    let args = [&["--autostart=false"][..], args].concat();
+    let args = [&["--autostart=false", "--timeout", "5s"][..], args].concat();
     r.reply(
         &args,
         result
@@ -363,17 +363,34 @@ fn capture_uses_one_unscoped_call_and_keeps_colored_screen_rows() {
     assert_eq!(calls.len(), 2);
     assert_eq!(
         calls[0].args,
-        ["--autostart=false", "do", "-e", SCRIPT, "--json"]
+        [
+            "--autostart=false",
+            "--timeout",
+            "5s",
+            "do",
+            "-e",
+            SCRIPT,
+            "--json"
+        ]
     );
     let capture = &calls[1];
     assert_eq!(capture.env_remove, UNSCOPED);
-    assert_eq!(capture.args.len(), 7);
+    assert_eq!(capture.args.len(), 9);
     assert_eq!(
-        capture.args[..6],
-        ["--autostart=false", "do", "-e", CAPTURE, "--json", "--args"]
+        capture.args[..8],
+        [
+            "--autostart=false",
+            "--timeout",
+            "5s",
+            "do",
+            "-e",
+            CAPTURE,
+            "--json",
+            "--args"
+        ]
     );
     assert_eq!(
-        serde_json::from_str::<Value>(&capture.args[6]).unwrap(),
+        serde_json::from_str::<Value>(&capture.args[8]).unwrap(),
         json!({"session_id": WORK, "block_id": HERE, "budget": 131_072})
     );
 
@@ -443,7 +460,16 @@ fn capture_reports_missing_pane_after_refresh() {
     let calls = r.calls();
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|call| {
-        call.args == ["--autostart=false", "do", "-e", SCRIPT, "--json"]
+        call.args
+            == [
+                "--autostart=false",
+                "--timeout",
+                "5s",
+                "do",
+                "-e",
+                SCRIPT,
+                "--json",
+            ]
             && call.env_remove == UNSCOPED
     }));
 }
@@ -574,9 +600,9 @@ fn switching_focuses_block_then_selects_app_attached_to_left_session() {
     assert_eq!(rex.switch(&pane.id).unwrap(), None);
     let calls = r.calls();
     assert_eq!(calls.len(), 4);
-    assert_eq!(calls[1].args[5], "session.focus_block");
-    assert_eq!(calls[2].args[1..], ["client", "ls", "--json"]);
-    assert_eq!(calls[3].args[4], "session.select");
+    assert_eq!(calls[1].args[7], "session.focus_block");
+    assert_eq!(calls[2].args[3..], ["client", "ls", "--json"]);
+    assert_eq!(calls[3].args[6], "session.select");
 }
 
 fn sidecar_select_reply(r: &FixtureRunner, app: &str) {
@@ -611,7 +637,7 @@ fn switch_prefers_rex_client_to_owner_without_listing_clients() {
     assert_eq!(rex.switch(SIDECAR).unwrap(), None);
     let calls = r.calls();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].args[1..3], ["-C", "other-mac"]);
+    assert_eq!(calls[1].args[3..5], ["-C", "other-mac"]);
 }
 
 #[test]
@@ -673,9 +699,9 @@ fn missing_app_still_focuses_target_window() {
     assert!(hint.contains("work") && hint.ends_with("no connected Rex app client"));
 }
 
-struct TempPath(PathBuf);
+pub(super) struct TempPath(pub(super) PathBuf);
 impl TempPath {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let stamp = std::time::SystemTime::now()
@@ -795,8 +821,8 @@ fn ambiguous_apps_still_focus_and_record_target_then_left_without_selecting() {
     );
     let calls = r.calls();
     assert_eq!(calls.len(), 4);
-    assert_eq!(calls[2].args[5], "session.focus_window");
-    assert_eq!(calls[3].args[1..], ["client", "ls", "--json"]);
+    assert_eq!(calls[2].args[7], "session.focus_window");
+    assert_eq!(calls[3].args[3..], ["client", "ls", "--json"]);
     let stored: Value = serde_json::from_slice(&std::fs::read(&path.0).unwrap()).unwrap();
     assert_eq!(stored, json!({"endpoint":[target.id,WORK]}));
 }
@@ -1116,6 +1142,93 @@ fn float_move_uses_tiled_anchor_if_floating_is_focused_and_restores_block() {
     assert_eq!(r.calls().len(), 6);
     rex.float_pane_in_window("anchor", "dest", &cfg).unwrap();
     assert_eq!(r.calls().len(), 6);
+}
+
+#[test]
+fn non_terminal_capture_uses_cached_snapshot_without_runner_calls() {
+    let view = snapshot(&[
+        json!({"session_id":"s","windows":[{"window_id":"w","layers":[
+            {"kind":"tiled","blocks":[{"block_id":"tunnel","creator_name":"com.superlogical.tunnel"}]}
+        ]}]}),
+    ]);
+    let (rex, runner) = setup(&view, None);
+    rex.tree().unwrap();
+    let calls = runner.calls();
+    assert_eq!(
+        rex.capture("tunnel").unwrap(),
+        "This block has no terminal preview"
+    );
+    assert_eq!(
+        rex.capture("tunnel").unwrap(),
+        "This block has no terminal preview"
+    );
+    assert_eq!(runner.calls(), calls);
+}
+
+#[test]
+fn timeouts_are_reported_without_closing_picker() {
+    let (rex, runner) = setup(SNAPSHOT, Some(HERE));
+    let mut state = State::new(
+        PickerOptions::default(),
+        rex.tree().unwrap(),
+        rex.current().unwrap(),
+        Some(HERE.into()),
+    );
+    runner.reply(
+        &[
+            "--autostart=false",
+            "--timeout",
+            "5s",
+            "do",
+            "-e",
+            SCRIPT,
+            "--json",
+        ],
+        Err(RunnerError::Timeout(Duration::from_secs(6))),
+    );
+    let keymap = Keymap::from_toml(&preset::keymap(), None).unwrap();
+    // Tick failures propagate to the app's nonfatal error display.
+    assert!(
+        state
+            .refresh(&rex)
+            .unwrap_err()
+            .to_string()
+            .contains("timed out after 6s")
+    );
+    runner.reply(
+        &[
+            "--autostart=false",
+            "--timeout",
+            "5s",
+            "api",
+            "call",
+            "-s",
+            WORK,
+            "session.set_label",
+            &json!({"label":"x"}).to_string(),
+        ],
+        Err(RunnerError::Timeout(Duration::from_secs(6))),
+    );
+    // An interactive operation exercises the picker's error display directly.
+    for key in ["r", "<C-u>", "x", "<Enter>"] {
+        assert!(
+            state
+                .handle_key(key.parse().unwrap(), &keymap, &rex)
+                .is_none()
+        );
+    }
+    assert!(
+        state
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("timed out after 6s")
+    );
+    assert!(
+        state
+            .handle_key("q".parse().unwrap(), &keymap, &rex)
+            .is_some()
+    );
 }
 
 #[test]

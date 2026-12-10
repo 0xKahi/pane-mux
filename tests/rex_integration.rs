@@ -13,6 +13,46 @@ use pane_mux::{
 };
 use serde_json::Value;
 
+mod common;
+
+#[cfg(unix)]
+#[test]
+fn rex_process_timeout_exits_two_before_terminal_setup() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = common::TempDir::new();
+    // A hung CLI, not a hanging or modified shared Rex server.
+    dir.write("rex", "#!/bin/sh\nexec /bin/sleep 30\n");
+    fs::set_permissions(dir.0.join("rex"), fs::Permissions::from_mode(0o755)).unwrap();
+    let start = Instant::now();
+    let mut child = dir
+        .command()
+        .env("PATH", &dir.0)
+        .env("PANE_MUX_BACKEND", "rex")
+        .env("REX_SERVER", "fixture")
+        .env("REX_BLOCK", "block:fixture")
+        .arg("switch-session")
+        .spawn()
+        .unwrap();
+    let output = loop {
+        if child.try_wait().unwrap().is_some() {
+            break child.wait_with_output().unwrap();
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Rex timeout failed to bound CLI startup");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("rex timed out after 6s"), "{stderr}");
+    assert!(!stderr.contains("\x1b[?1049h"));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
 const UNSCOPED: &[&str] = &["REX_SESSION", "REX_BLOCK", "REX_CLIENT"];
 
 struct Sessions {
@@ -85,6 +125,55 @@ fn strip_csi(text: &str) -> String {
         }
     }
     plain
+}
+
+#[test]
+#[ignore = "needs a running Rex server in REX_SERVER"]
+fn live_rex_lua_fixtures_cover_capture_and_bootstrap_fallbacks() {
+    let server = std::env::var("REX_SERVER").expect("set REX_SERVER");
+    let rex = RexCli::with_runner(Some(server), None, ProcessRunner);
+    let capture_script = format!(
+        "local function run_capture(rex)\n{}\nend\n{}",
+        include_str!("../src/rex/capture.lua"),
+        include_str!("../src/rex/fixtures/capture_paths_test.lua")
+    );
+    let captures = json(&rex, &["do", "-e", &capture_script, "--json"]);
+    assert_eq!(
+        captures[0]["capture"],
+        serde_json::json!({
+            "rows":0,"content":"screen 1\nscreen 2\n","partial":false
+        })
+    );
+    assert_eq!(captures[0]["calls"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        captures[1]["capture"],
+        serde_json::json!({
+            "rows":2,"content":"cut line\nscreen 1\nscreen 2\n","partial":true
+        })
+    );
+    assert_eq!(captures[1]["calls"].as_array().unwrap().len(), 5);
+
+    let snapshot_script = format!(
+        "local function run_snapshot(rex)\n{}\nend\n{}",
+        include_str!("../src/rex/snapshot.lua"),
+        include_str!("../src/rex/fixtures/snapshot_bootstrap_test.lua")
+    );
+    let snapshots = json(&rex, &["do", "-e", &snapshot_script, "--json"]);
+    assert_eq!(snapshots[0]["snapshot"], snapshots[1]["snapshot"]);
+    let sessions = snapshots[0]["snapshot"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["session_id"], "second");
+    assert_eq!(sessions[1]["session_id"], "first");
+    let blocks = &sessions[0]["windows"][0]["layers"][0]["blocks"];
+    assert_eq!(blocks[0]["process_name"], "vim");
+    assert_eq!(blocks[1]["creator_name"], "com.superlogical.tunnel");
+    assert!(
+        sessions[1]["windows"][0]["layers"][0]["blocks"][0]
+            .get("process_name")
+            .is_none()
+    );
+    assert_eq!(snapshots[0]["calls"].as_array().unwrap().len(), 4);
+    assert_eq!(snapshots[1]["calls"].as_array().unwrap().len(), 7);
 }
 
 #[test]

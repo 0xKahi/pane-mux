@@ -63,6 +63,7 @@ struct Block {
     #[serde(default)]
     label: String,
     process_name: Option<String>,
+    creator_name: Option<String>,
     owner: Option<String>,
 }
 
@@ -72,6 +73,21 @@ pub(super) struct SelfBlock {
 }
 
 impl Snapshot {
+    pub(super) fn non_terminal_blocks(&self) -> std::collections::HashSet<String> {
+        self.sessions
+            .iter()
+            .flat_map(|s| &s.windows)
+            .flat_map(|w| &w.layers)
+            .flat_map(|l| &l.blocks)
+            .filter(|b| {
+                b.creator_name
+                    .as_deref()
+                    .is_some_and(|name| name != "com.superlogical.terminal")
+            })
+            .map(|b| b.block_id.clone())
+            .collect()
+    }
+
     pub(super) fn into_tree(self, self_block: Option<&str>) -> (Tree, Option<SelfBlock>) {
         let mut found = None;
         let sessions = self
