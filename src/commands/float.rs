@@ -397,6 +397,23 @@ mod tests {
         tmux::{FakeTmux, sample_tree},
     };
 
+    #[test]
+    fn stash_command_overlays_snapshot_options() {
+        let fake = FakeTmux::new(sample_tree(&["work", "temp"]));
+        fake.float_pane_in_window(
+            "%1",
+            "@0",
+            &crate::config::settings::FloatingPaneConfig {
+                width: 50,
+                height: 50,
+                position: crate::config::settings::FloatingPosition::Centre,
+            },
+        )
+        .unwrap();
+        run_stash(Some("%0"), &fake).unwrap();
+        assert_eq!(fake.tree().unwrap().stash_counts().get("@0"), Some(&1));
+    }
+
     fn source(tmux: &dyn FloatMux) -> Source {
         resolve(Some("%0"), tmux, false).unwrap()
     }

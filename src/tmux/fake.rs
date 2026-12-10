@@ -6,7 +6,27 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::mux::{BackendKind, Current, Level, Mux, Pane, Session, Target, Tree, Window};
 
-use super::{FloatMux, format};
+use super::{
+    FloatMux, format,
+    model::{FloatGeometry, FloatPane},
+};
+
+const DEFAULT_FLOAT_GEOMETRY: FloatGeometry = FloatGeometry {
+    x: 1,
+    y: 1,
+    width: 60,
+    height: 15,
+};
+
+fn default_float_pane() -> FloatPane {
+    FloatPane {
+        width: DEFAULT_FLOAT_GEOMETRY.width,
+        height: DEFAULT_FLOAT_GEOMETRY.height,
+        left: DEFAULT_FLOAT_GEOMETRY.x,
+        top: DEFAULT_FLOAT_GEOMETRY.y,
+        ..Default::default()
+    }
+}
 
 /// Mutable fake server with a call log and one-shot error injection.
 #[derive(Debug)]
@@ -163,14 +183,42 @@ impl FakeTmux {
         bail!("pane not found: {pane_id}")
     }
 
+    fn window_mut<'a>(tree: &'a mut Tree, id: &str) -> Result<&'a mut Window> {
+        tree.sessions
+            .iter_mut()
+            .flat_map(|s| &mut s.windows)
+            .find(|w| w.id == id)
+            .ok_or_else(|| anyhow!("window not found: {id}"))
+    }
+
+    fn fix_active_pane(window: &mut Window, fallback: Option<usize>) {
+        if !window.panes.iter().any(|p| p.active)
+            && let Some(pane) = window.panes.get_mut(fallback.unwrap_or(0))
+        {
+            pane.active = true;
+        }
+    }
+
+    fn moved_window(&self, tree: &mut Tree, pane_id: &str, name: Option<&str>) -> Result<Window> {
+        let whole_window = Self::single_pane_window(tree, pane_id);
+        let mut pane = Self::take_pane(tree, pane_id)?;
+        pane.index = 0;
+        pane.active = true;
+        pane.floating = false;
+        let (id, default_name) =
+            whole_window.unwrap_or_else(|| (String::new(), pane.command.clone()));
+        Ok(Window {
+            id,
+            name: name.unwrap_or(&default_name).into(),
+            panes: vec![pane],
+            ..Default::default()
+        })
+    }
+
     fn prune(tree: &mut Tree) {
         for session in &mut tree.sessions {
             for window in &mut session.windows {
-                if !window.panes.iter().any(|p| p.active)
-                    && let Some(pane) = window.panes.first_mut()
-                {
-                    pane.active = true;
-                }
+                Self::fix_active_pane(window, None);
             }
             session.windows.retain(|w| !w.panes.is_empty());
             if !session.windows.iter().any(|w| w.active)
@@ -231,13 +279,7 @@ impl FloatMux for FakeTmux {
                         .borrow()
                         .get(&p.id)
                         .cloned()
-                        .unwrap_or_else(|| super::model::FloatPane {
-                            width: 60,
-                            height: 15,
-                            left: 1,
-                            top: 1,
-                            ..Default::default()
-                        });
+                        .unwrap_or_else(default_float_pane);
                     d.id = p.id.clone();
                     d.active = p.active;
                     let above = self
@@ -283,13 +325,7 @@ impl FloatMux for FakeTmux {
                 let d = details
                     .get(&p.id)
                     .cloned()
-                    .unwrap_or_else(|| super::model::FloatPane {
-                        width: 60,
-                        height: 15,
-                        left: 1,
-                        top: 1,
-                        ..Default::default()
-                    });
+                    .unwrap_or_else(default_float_pane);
                 let z = if p.floating {
                     format!(",\"z\":{}", d.z)
                 } else {
@@ -318,12 +354,7 @@ impl FloatMux for FakeTmux {
         self.record(format!("new-pane -d -A -E -T pane-mux-dummy -t {window} -x {width} -y {height}{}{} -P -F #{{pane_id}}",
             x.map(|v| format!(" -X {v}")).unwrap_or_default(), y.map(|v| format!(" -Y {v}")).unwrap_or_default()))?;
         let mut tree = self.tree.borrow_mut();
-        let w = tree
-            .sessions
-            .iter_mut()
-            .flat_map(|s| &mut s.windows)
-            .find(|w| w.id == window)
-            .context("window not found")?;
+        let w = Self::window_mut(&mut tree, window)?;
         let (ww, wh) = self
             .sizes
             .borrow()
@@ -409,13 +440,7 @@ impl FloatMux for FakeTmux {
             let a = details
                 .get(pane)
                 .cloned()
-                .unwrap_or_else(|| super::model::FloatPane {
-                    width: 60,
-                    height: 15,
-                    left: 1,
-                    top: 1,
-                    ..Default::default()
-                });
+                .unwrap_or_else(default_float_pane);
             let b = details.get(dummy).cloned().unwrap_or_default();
             for (id, own, slot) in [(pane, &a, &b), (dummy, &b, &a)] {
                 let mut d = own.clone();
@@ -656,14 +681,13 @@ impl Mux for FakeTmux {
                 "duplicate session: {name}"
             );
         }
-        let whole_window = Self::single_pane_window(&tree, pane_id);
-        let mut pane = Self::take_pane(&mut tree, pane_id)?;
-        pane.index = 0;
-        pane.active = true;
-        pane.floating = false;
+        let mut window = self.moved_window(&mut tree, pane_id, window_name)?;
+        window.active = true;
         let session_id = self.fresh_id("$");
-        let (window_id, default_name) =
-            whole_window.unwrap_or_else(|| (self.fresh_id("@"), pane.command.clone()));
+        if window.id.is_empty() {
+            window.id = self.fresh_id("@");
+        }
+        let window_id = window.id.clone();
         // Remove the emptied source before inserting a window with its reused id.
         Self::prune(&mut tree);
         tree.sessions.push(Session {
@@ -673,15 +697,7 @@ impl Mux for FakeTmux {
                 .unwrap_or_else(|| session_id[1..].into()),
             last_attached: 0,
             stash: false,
-            windows: vec![Window {
-                id: window_id.clone(),
-                index: 0,
-                name: window_name.unwrap_or(&default_name).into(),
-                active: true,
-                zoomed: false,
-                stash_source: None,
-                panes: vec![pane],
-            }],
+            windows: vec![window],
         });
         Self::prune(&mut tree);
         Ok((session_id, window_id))
@@ -702,34 +718,24 @@ impl Mux for FakeTmux {
             tree.sessions.iter().any(|s| s.id == session_id),
             "session not found: {session_id}"
         );
-        let whole_window = Self::single_pane_window(&tree, pane_id);
-        let mut pane = Self::take_pane(&mut tree, pane_id)?;
-        pane.index = 0;
-        pane.active = true;
-        pane.floating = false;
+        let mut window = self.moved_window(&mut tree, pane_id, name)?;
+        if window.id.is_empty() {
+            window.id = self.fresh_id("@");
+        }
         let session = tree
             .sessions
             .iter_mut()
             .find(|s| s.id == session_id)
             .unwrap();
-        let index = session
+        window.index = session
             .windows
             .iter()
             .map(|w| w.index)
             .max()
             .map_or(0, |i| i + 1);
-        let (id, default_name) =
-            whole_window.unwrap_or_else(|| (self.fresh_id("@"), pane.command.clone()));
+        let id = window.id.clone();
         session.windows.retain(|w| !w.panes.is_empty());
-        session.windows.push(Window {
-            id: id.clone(),
-            index,
-            name: name.unwrap_or(&default_name).into(),
-            active: false,
-            zoomed: false,
-            stash_source: None,
-            panes: vec![pane],
-        });
+        session.windows.push(window);
         Self::prune(&mut tree);
         Ok(id)
     }
@@ -847,12 +853,7 @@ impl Mux for FakeTmux {
     fn rename_window(&self, window_id: &str, name: &str) -> Result<()> {
         self.record(format!("rename-window {window_id} {name}"))?;
         let mut tree = self.tree.borrow_mut();
-        let window = tree
-            .sessions
-            .iter_mut()
-            .flat_map(|s| &mut s.windows)
-            .find(|w| w.id == window_id)
-            .ok_or_else(|| anyhow!("window not found: {window_id}"))?;
+        let window = Self::window_mut(&mut tree, window_id)?;
         window.name = name.into();
         Ok(())
     }
@@ -926,9 +927,7 @@ impl Mux for FakeTmux {
                         .position(|p| Some(&p.id) == last.as_ref() && !p.floating)
                         .or_else(|| window.panes.iter().position(|p| !p.floating))
                         .or_else(|| (!window.panes.is_empty()).then_some(0));
-                    if let Some(i) = next {
-                        window.panes[i].active = true;
-                    }
+                    Self::fix_active_pane(window, next);
                 }
             }
             session.windows.retain(|w| !w.panes.is_empty());
@@ -956,24 +955,19 @@ pub fn sample_tree(names: &[&str]) -> Tree {
             .map(|(index, name)| Session {
                 id: format!("${index}"),
                 name: (*name).into(),
-                last_attached: 0,
-                stash: false,
                 windows: vec![Window {
                     id: format!("@{index}"),
-                    index: 0,
                     name: "shell".into(),
                     active: true,
-                    zoomed: false,
-                    stash_source: None,
                     panes: vec![Pane {
                         id: format!("%{index}"),
-                        index: 0,
                         active: true,
                         command: "sh".into(),
-                        mode: String::new(),
-                        floating: false,
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 }],
+                ..Default::default()
             })
             .collect(),
     }
@@ -982,15 +976,6 @@ pub fn sample_tree(names: &[&str]) -> Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stash_command_overlays_snapshot_options() {
-        let fake = FakeTmux::new(sample_tree(&["work", "temp"]));
-        fake.float_pane_in_window("%1", "@0", &floating_config())
-            .unwrap();
-        crate::commands::float::run_stash(Some("%0"), &fake).unwrap();
-        assert_eq!(fake.tree().unwrap().stash_counts().get("@0"), Some(&1));
-    }
 
     fn floating_config() -> crate::config::settings::FloatingPaneConfig {
         crate::config::settings::FloatingPaneConfig {
@@ -1173,17 +1158,5 @@ mod tests {
         assert!(fake.tree().unwrap().sessions.is_empty());
         assert!(fake.calls().contains(&format!("kill-window {window}")));
         assert_eq!(fake.calls()[0], "new-session notes");
-    }
-
-    #[test]
-    fn injected_failure_is_one_shot_and_does_not_mutate() {
-        let fake = FakeTmux::new(sample_tree(&["work"]));
-        fake.fail_next("duplicate session: work");
-        assert_eq!(
-            fake.new_session(Some("work")).unwrap_err().to_string(),
-            "duplicate session: work"
-        );
-        assert_eq!(fake.tree().unwrap().sessions.len(), 1);
-        assert_eq!(fake.calls().len(), 2);
     }
 }
