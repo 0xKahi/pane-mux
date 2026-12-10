@@ -220,6 +220,51 @@ fn private_server_tree_capture_and_mutations() {
     floating_source_moves(&client, &session);
     float_swap_regressions(&client, &session);
     float_stash_round_trip(&client, &session);
+    dummy_only_stash_cleanup(&client, &session);
+}
+
+fn dummy_only_stash_cleanup(client: &TmuxCli, session: &str) {
+    use pane_mux::commands::float::{run_stash, run_toggle, run_unstash};
+    for keep_placeholder in [true, false] {
+        for operation in [run_unstash, run_toggle] {
+            let window = client.new_window(session, Some("dummy cleanup")).unwrap();
+            let tiled = client.float_window(&window).unwrap().panes[0].id.clone();
+            let float = float_pane(
+                client,
+                &window,
+                pane_mux::tmux::model::FloatGeometry {
+                    x: 1,
+                    y: 1,
+                    width: 20,
+                    height: 10,
+                },
+                None,
+            );
+            run_stash(Some(&tiled), client).unwrap();
+            let stash = stash_window(client, &window);
+            let placeholder = client
+                .float_window(&stash)
+                .unwrap()
+                .panes
+                .into_iter()
+                .find(|p| !p.floating)
+                .unwrap()
+                .id;
+            client
+                .new_dummy_float(&stash, "20", "10", None, None)
+                .unwrap();
+            client.kill_pane(&float).unwrap();
+            if !keep_placeholder {
+                client.kill_pane(&placeholder).unwrap();
+            }
+            operation(Some(&tiled), client).unwrap();
+            let tree = client.tree().unwrap();
+            assert!(tree.find_window(&stash).is_none());
+            assert!(!tree.sessions.iter().any(|s| s.name == "pmux"));
+            assert_eq!(client.float_window(&window).unwrap().panes.len(), 1);
+            client.kill_window(&window).unwrap();
+        }
+    }
 }
 
 fn float_stash_round_trip(client: &TmuxCli, session: &str) {
