@@ -63,13 +63,13 @@ impl Finder {
     }
 
     /// The id's 1-based position and total count among matching names.
-    pub fn position(&self, names: &[(String, &str)], id: &str) -> Option<(usize, usize)> {
+    pub fn position(&self, names: &[(impl AsRef<str>, &str)], id: &str) -> Option<(usize, usize)> {
         let mut position = None;
         let mut total = 0;
         for (candidate, name) in names {
             if self.matched(name).is_some() {
                 total += 1;
-                if candidate == id {
+                if candidate.as_ref() == id {
                     position = Some(total);
                 }
             }

@@ -78,9 +78,9 @@ fn rex_refuses_cross_session_pastes_and_keeps_cut() {
         assert_eq!(state.popup, None);
         assert_eq!(state.tree, before);
         assert!(
-            fake.calls()[calls..]
-                .iter()
-                .all(|call| call == "tree" || call.starts_with("capture-pane "))
+            fake.calls()[calls..].iter().all(|call| call == "tree"
+                || call == "current"
+                || call.starts_with("capture-pane "))
         );
     }
 }

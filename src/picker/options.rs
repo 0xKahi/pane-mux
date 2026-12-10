@@ -1,6 +1,6 @@
 //! Options shared by picker commands and state.
 
-use crate::mux::Level;
+use crate::mux::{Level, Tree};
 
 /// Session ordering chosen by the command.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -21,4 +21,6 @@ pub struct PickerOptions {
     pub cut_locked: bool,
     /// Start on the session containing this pane, without changing column focus.
     pub initial_pane: Option<String>,
+    /// Snapshot already fetched by the caller; consumed during startup.
+    pub prefetched_tree: Option<Tree>,
 }

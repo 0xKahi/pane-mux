@@ -128,7 +128,7 @@ fn default_find_bindings_and_which_listing() {
     key(&mut state, &fake, "/");
     assert!(state.which.is_none());
     assert!(
-        matches!(state.popup, Some(Popup::Input { ref title, ref value, purpose: InputPurpose::Find { previous: false, case: Case::Smart } }) if title == "Find next:" && value.is_empty())
+        matches!(state.popup, Some(Popup::Input { ref value, purpose: InputPurpose::Find { previous: false, case: Case::Smart } }) if value.is_empty())
     );
 }
 
@@ -175,7 +175,7 @@ fn find_incremental_wrap_include_no_match_and_child_preview() {
     find(&mut state, &fake, "a", true, Case::Smart);
     assert_eq!(state.session.as_deref(), Some("$0"));
     assert!(
-        matches!(state.popup, Some(Popup::Input { ref title, .. }) if title == "Find previous:")
+        matches!(state.popup, Some(Popup::Input { ref purpose, .. }) if purpose.title() == "Find previous:")
     );
 }
 
@@ -436,7 +436,7 @@ fn recent_order_refresh_reorders_without_losing_cursor() {
     );
 
     tree.sessions[2].last_attached = 400;
-    let refreshed = FakeTmux::new(tree);
+    let refreshed = FakeTmux::new(tree).with_current(fake.current().unwrap().unwrap());
     assert!(state.refresh(&refreshed).unwrap());
     assert_eq!(
         state
@@ -729,7 +729,7 @@ fn rex_preview_throttles_ticks_but_captures_new_selection_immediately() {
     let initial = state.last_capture.unwrap();
     let before_tick = fake.calls().len();
     assert!(!state.refresh_at(&fake, initial + REFRESH_TICK).unwrap());
-    assert_eq!(&fake.calls()[before_tick..], ["tree"]);
+    assert_eq!(&fake.calls()[before_tick..], ["tree", "current"]);
 
     state.focus = Level::Pane;
     state.select(Level::Window, Some("@10".into()));
@@ -746,7 +746,10 @@ fn rex_preview_throttles_ticks_but_captures_new_selection_immediately() {
             .refresh_at(&fake, selected + Duration::from_secs(1))
             .unwrap()
     );
-    assert_eq!(&fake.calls()[before_tick..], ["tree", "capture-pane %11"]);
+    assert_eq!(
+        &fake.calls()[before_tick..],
+        ["tree", "current", "capture-pane %11"]
+    );
 }
 
 #[test]
@@ -1189,6 +1192,89 @@ fn empty_tree_navigation_and_pick_are_safe_but_create_is_available() {
     key(&mut state, &fake, "a");
     key(&mut state, &fake, "<Enter>");
     assert_eq!(state.sessions().len(), 1);
+}
+
+#[test]
+fn first_preview_failure_is_shown_and_navigation_recovers() {
+    let fake = fixture();
+    fake.fail_next_matching("capture-pane", "preview timed out");
+    let mut state = State::load(PickerOptions::default(), &fake, None).unwrap();
+    assert_eq!(state.preview.content, "Error: preview timed out");
+    assert_eq!(state.preview.text().to_string(), "Error: preview timed out");
+    assert_eq!(state.message.as_deref(), Some("preview timed out"));
+    for key_name in ["l", "l", "j"] {
+        key(&mut state, &fake, key_name);
+    }
+    assert_eq!(state.preview.pane_id.as_deref(), Some("%11"));
+    assert_eq!(state.preview.text().to_string(), "second pane");
+}
+
+#[test]
+fn unchanged_refresh_keeps_parsed_preview_and_ignores_capture_timestamp() {
+    let fake = fixture();
+    let mut state = state(&fake);
+    let parsed = state.preview.text().lines.as_ptr();
+    let captured = state.last_capture.unwrap();
+    assert!(!state.refresh_at(&fake, captured + REFRESH_TICK).unwrap());
+    assert_eq!(state.last_capture, Some(captured + REFRESH_TICK));
+    assert_eq!(state.preview.text().lines.as_ptr(), parsed);
+}
+
+#[test]
+fn preview_cache_reuses_identical_content_and_invalidates_changed_content() {
+    let mut preview = Preview::default();
+    let red = "\x1b[31mred\x1b[0m".to_string();
+    assert!(preview.set_content(red.clone()));
+    assert_eq!(
+        preview.text().lines[0].spans[0].style.fg,
+        Some(ratatui::style::Color::Red)
+    );
+    let parsed = preview.text().lines.as_ptr();
+    assert!(!preview.set_content(red));
+    assert_eq!(preview.text().lines.as_ptr(), parsed);
+    assert!(preview.set_content("\x1b[32mgreen\x1b[0m".into()));
+    assert_eq!(preview.text().to_string(), "green");
+    assert_eq!(
+        preview.text().lines[0].spans[0].style.fg,
+        Some(ratatui::style::Color::Green)
+    );
+    let mut same = preview.clone();
+    same.parsed = Text::raw("not part of equality");
+    assert_eq!(preview, same);
+}
+
+#[test]
+fn refreshed_current_markers_and_pending_delete_use_latest_current() {
+    let fake = fixture();
+    let mut state = state(&fake);
+    key(&mut state, &fake, "l");
+    key(&mut state, &fake, "k");
+    assert_eq!(state.window.as_deref(), Some("@0"));
+    state.apply(&Action::Remove, &fake);
+    assert!(matches!(state.popup, Some(Popup::Confirm { .. })));
+    let fake = fake.with_current(Current {
+        session_id: "$0".into(),
+        window_id: "@0".into(),
+        pane_id: "%0".into(),
+    });
+    assert!(state.refresh(&fake).unwrap());
+    assert!(state.is_current("@0"));
+    assert!(state.is_current("%0"));
+    assert!(!state.is_current("@10"));
+    assert!(!state.is_current("%10"));
+    key(&mut state, &fake, "y");
+    assert_eq!(
+        state.message.as_deref(),
+        Some("Cannot delete the current item")
+    );
+    assert!(state.tree.find_window("@0").is_some());
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("kill-window"))
+    );
+    assert!(!state.refresh(&fake).unwrap());
 }
 
 #[test]

@@ -1,11 +1,10 @@
 //! ANSI-aware pane preview and self-pane placeholder.
 
-use ansi_to_tui::IntoText;
 use ratatui::{
     Frame,
     layout::{Alignment, Rect},
     style::Style,
-    text::{Line, Text},
+    text::Line,
     widgets::{Block, BorderType, Paragraph},
 };
 
@@ -42,13 +41,9 @@ pub(super) fn render(frame: &mut Frame, area: Rect, state: &State, mux: &dyn Mux
         );
         frame.render_widget(Paragraph::new(message).alignment(Alignment::Center), row);
     } else {
-        let text = state
-            .preview
-            .content
-            .into_text()
-            .unwrap_or_else(|_| Text::raw("(unable to decode pane preview)"));
+        let text = state.preview.text();
         frame.render_widget(
-            Paragraph::new(text).scroll((state.preview.scroll, 0)),
+            Paragraph::new(text.clone()).scroll((state.preview.scroll, 0)),
             inner,
         );
     }
