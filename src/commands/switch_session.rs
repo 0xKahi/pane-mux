@@ -25,12 +25,8 @@ pub fn run(tmux: &dyn Mux, loaded: &Loaded) -> Result<Outcome> {
         ..PickerOptions::default()
     };
     match picker::run(options, tmux, loaded)? {
-        Exit::Pick {
-            target,
-            level,
-            tree,
-        } => {
-            tmux.switch_client(&tmux.target_string(&tree, &target, level))?;
+        Exit::Pick { target, level } => {
+            tmux.switch_client(&tmux.target_string(&target, level))?;
             Ok(Outcome::Done)
         }
         Exit::Cancel => Ok(Outcome::Cancelled),

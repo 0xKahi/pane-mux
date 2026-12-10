@@ -8,8 +8,7 @@ use super::merge;
 
 /// Optional style components; omitted components leave the terminal style unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct StyleDef {
     #[cfg_attr(test, schemars(with = "Option<super::schema::Colour>"))]
     pub fg: Option<Color>,
@@ -51,8 +50,7 @@ impl From<&StyleDef> for Style {
 
 /// All appearance settings from theme.toml.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct Theme {
     pub picker: PickerTheme,
     pub preview: PreviewTheme,
@@ -71,16 +69,18 @@ pub struct Theme {
 impl Theme {
     /// Deep-merge the optional user theme and deserialize all styles.
     pub fn from_toml(preset: &str, user: Option<&str>) -> anyhow::Result<Self> {
-        merge::from_toml(preset, user)?
-            .try_into()
-            .context("invalid theme settings")
+        Self::from_table(merge::from_toml(preset, user)?)
+    }
+
+    /// Deserialize an already merged theme table.
+    pub(super) fn from_table(table: toml::Table) -> anyhow::Result<Self> {
+        table.try_into().context("invalid theme settings")
     }
 }
 
 /// Tree column appearance.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct PickerTheme {
     pub border: StyleDef,
     pub session: StyleDef,
@@ -93,8 +93,7 @@ pub struct PickerTheme {
 
 /// Pane preview frame appearance.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct PreviewTheme {
     pub border: StyleDef,
     pub title: StyleDef,
@@ -102,8 +101,7 @@ pub struct PreviewTheme {
 
 /// Glyph and colour for a tree level or row indicator. Empty text hides it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct Icon {
     pub text: String,
     #[cfg_attr(test, schemars(with = "Option<super::schema::Colour>"))]
@@ -112,8 +110,7 @@ pub struct Icon {
 
 /// Icons for tmux tree levels and row indicators.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct Icons {
     pub session: Icon,
     pub window: Icon,
@@ -124,8 +121,7 @@ pub struct Icons {
 
 /// Cut-pane row marker and header badge.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct MarkerTheme {
     pub cut: StyleDef,
     pub symbol: String,
@@ -134,8 +130,7 @@ pub struct MarkerTheme {
 
 /// Hovered-row caps and the current-item marker.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct IndicatorTheme {
     pub parent: StyleDef,
     pub current: StyleDef,
@@ -146,8 +141,7 @@ pub struct IndicatorTheme {
 
 /// Cap text; either omitted side retains its default glyph.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct IndicatorPadding {
     pub open: String,
@@ -165,8 +159,7 @@ impl Default for IndicatorPadding {
 
 /// Marker text with the same optional colour/modifier fields as other styles.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct ActiveIndicator {
     pub text: String,
     #[serde(flatten)]
@@ -175,8 +168,7 @@ pub struct ActiveIndicator {
 
 /// Active layer label in the status line.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct ModeTheme {
     pub normal: StyleDef,
     pub input: StyleDef,
@@ -185,8 +177,7 @@ pub struct ModeTheme {
 
 /// Status line background and informational text.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct StatusTheme {
     pub overall: StyleDef,
     pub label: StyleDef,
@@ -195,8 +186,7 @@ pub struct StatusTheme {
 
 /// Multi-key continuation popup.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct WhichTheme {
     pub border: StyleDef,
     pub key: StyleDef,
@@ -206,8 +196,7 @@ pub struct WhichTheme {
 
 /// Destructive-action confirmation popup.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct ConfirmTheme {
     pub border: StyleDef,
     pub title: StyleDef,
@@ -216,8 +205,7 @@ pub struct ConfirmTheme {
 
 /// Name entry popup.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct InputTheme {
     pub border: StyleDef,
     pub title: StyleDef,
@@ -227,8 +215,7 @@ pub struct InputTheme {
 
 /// Key-binding help popup.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct HelpTheme {
     pub border: StyleDef,
     pub title: StyleDef,
@@ -240,8 +227,7 @@ pub struct HelpTheme {
 
 /// Non-fatal error messages.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct NotifyTheme {
     pub error: StyleDef,
 }

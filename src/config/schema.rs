@@ -172,6 +172,9 @@ fn built_in_presets_validate() {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
+// Editor schemas are a separate contract from runtime loader diagnostics:
+// they reject unknown fields that the loader deliberately accepts, and their
+// generated ranges/enums must be checked independently of Rust validation.
 #[test]
 fn partial_files_and_strict_scenarios() {
     for (_, schema, _) in schemas() {

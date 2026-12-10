@@ -26,12 +26,8 @@ pub fn run(level: Option<Level>, tmux: &dyn Mux, loaded: &Loaded) -> Result<Outc
         tmux,
         loaded,
     )? {
-        Exit::Pick {
-            target,
-            level,
-            tree,
-        } => {
-            println!("{}", tmux.target_string(&tree, &target, level));
+        Exit::Pick { target, level } => {
+            println!("{}", tmux.target_string(&target, level));
             Ok(Outcome::Done)
         }
         Exit::Cancel => Ok(Outcome::Cancelled),

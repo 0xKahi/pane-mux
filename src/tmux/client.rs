@@ -1,12 +1,34 @@
 //! All real tmux access goes through this synchronous interface.
 
-use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::mux::{Current, Level, Mux, Target, Tree};
+use crate::mux::{
+    Current, Level, Mux, Target, Tree,
+    process::{self, ProcessError},
+};
 
 use super::format;
+
+/// Target scope for batched tmux user options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionScope {
+    Session,
+    Window,
+    Pane,
+}
+
+impl OptionScope {
+    /// Existing tmux scope spelling; session scope needs no command flag.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Window => "-w",
+            Self::Pane => "-p",
+        }
+    }
+}
 
 /// Tmux-specific primitives for managing floating panes.
 ///
@@ -27,6 +49,9 @@ pub trait FloatMux: Mux {
     fn swap_and_kill(&self, pane: &str, dummy: &str) -> Result<()>;
     /// Scope is "session", "-w" (window), or "-p" (pane).
     fn set_option(&self, scope: &str, target: &str, name: &str, value: &str) -> Result<()>;
+    /// Set all options in one chained invocation, preserving input order.
+    fn set_options(&self, scope: OptionScope, target: &str, options: &[(&str, &str)])
+    -> Result<()>;
     fn option(&self, scope: &str, target: &str, name: &str) -> Result<String>;
     fn resize_window(&self, window: &str, width: i32, height: i32) -> Result<()>;
     fn toggle_zoom(&self, pane: &str) -> Result<()>;
@@ -59,23 +84,41 @@ impl TmuxCli {
 
     /// Execute arguments directly, never through a shell.
     pub fn run(&self, args: &[&str]) -> Result<String> {
-        let mut command = Command::new("tmux");
-        if let Some(socket) = &self.socket {
-            command.args(["-L", socket, "-f", "/dev/null"]);
-            command.env_remove("TMUX").env_remove("TMUX_PANE");
+        let mut argv = Vec::new();
+        let env_remove = if let Some(socket) = &self.socket {
+            argv.extend(["-L", socket, "-f", "/dev/null"]);
+            &["TMUX", "TMUX_PANE"][..]
+        } else {
+            &[][..]
+        };
+        argv.extend_from_slice(args);
+        let timeout = command_timeout();
+        match process::run("tmux", &argv, env_remove, timeout) {
+            Ok(output) => Ok(output.stdout),
+            Err(ProcessError::Spawn(error)) => {
+                Err(error).context("could not run tmux; ensure tmux is installed and on PATH")
+            }
+            Err(ProcessError::Exit { stderr, .. }) => {
+                bail!("tmux {}: {}", args.first().unwrap_or(&""), stderr.trim())
+            }
+            Err(ProcessError::Timeout(duration)) => {
+                bail!(
+                    "tmux {}: timed out after {}s",
+                    args.first().unwrap_or(&""),
+                    duration.as_secs_f64()
+                )
+            }
         }
-        let output = command
-            .args(args)
-            .output()
-            .context("could not run tmux; ensure tmux is installed and on PATH")?;
-        if !output.status.success() {
-            bail!(
-                "tmux {}: {}",
-                args.first().unwrap_or(&""),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        String::from_utf8(output.stdout).context("tmux returned invalid UTF-8")
+    }
+
+    /// Execute a command whose output is unused.
+    fn run_unit(&self, args: &[&str]) -> Result<()> {
+        self.run(args).map(|_| ())
+    }
+
+    /// Execute a command returning one id/value, removing surrounding whitespace.
+    fn run_line(&self, args: &[&str]) -> Result<String> {
+        Ok(self.run(args)?.trim().to_owned())
     }
 
     /// Query current ids with an injected environment value for deterministic tests.
@@ -151,11 +194,11 @@ impl FloatMux for TmuxCli {
             args.extend(["-Y", y]);
         }
         args.extend(["-P", "-F", "#{pane_id}"]);
-        Ok(self.run(&args)?.trim().into())
+        self.run_line(&args)
     }
 
     fn swap_and_kill(&self, pane: &str, dummy: &str) -> Result<()> {
-        self.run(&[
+        self.run_unit(&[
             "swap-pane",
             "-d",
             "-Z",
@@ -168,7 +211,6 @@ impl FloatMux for TmuxCli {
             "-t",
             dummy,
         ])
-        .map(|_| ())
     }
 
     fn set_option(&self, scope: &str, target: &str, name: &str, value: &str) -> Result<()> {
@@ -177,7 +219,30 @@ impl FloatMux for TmuxCli {
             args.push(scope);
         }
         args.extend(["-t", target, name, value]);
-        self.run(&args).map(|_| ())
+        self.run_unit(&args)
+    }
+
+    fn set_options(
+        &self,
+        scope: OptionScope,
+        target: &str,
+        options: &[(&str, &str)],
+    ) -> Result<()> {
+        if options.is_empty() {
+            return Ok(());
+        }
+        let mut args = Vec::new();
+        for (key, value) in options {
+            if !args.is_empty() {
+                args.push(";");
+            }
+            args.push("set-option");
+            if scope != OptionScope::Session {
+                args.push(scope.as_str());
+            }
+            args.extend(["-t", target, key, value]);
+        }
+        self.run_unit(&args)
     }
 
     fn option(&self, scope: &str, target: &str, name: &str) -> Result<String> {
@@ -186,11 +251,12 @@ impl FloatMux for TmuxCli {
             args.push(scope);
         }
         args.extend(["-qv", "-t", target, name]);
+        // User option values may intentionally start with whitespace.
         Ok(self.run(&args)?.trim_end().into())
     }
 
     fn resize_window(&self, window: &str, width: i32, height: i32) -> Result<()> {
-        self.run(&[
+        self.run_unit(&[
             "resize-window",
             "-t",
             window,
@@ -199,20 +265,18 @@ impl FloatMux for TmuxCli {
             "-y",
             &height.to_string(),
         ])
-        .map(|_| ())
     }
 
     fn toggle_zoom(&self, pane: &str) -> Result<()> {
-        self.run(&["resize-pane", "-Z", "-t", pane]).map(|_| ())
+        self.run_unit(&["resize-pane", "-Z", "-t", pane])
     }
 
     fn select_pane(&self, pane: &str) -> Result<()> {
-        self.run(&["select-pane", "-t", pane]).map(|_| ())
+        self.run_unit(&["select-pane", "-t", pane])
     }
 
     fn display_message(&self, target: &str, message: &str) -> Result<()> {
-        self.run(&["display-message", "-t", target, message])
-            .map(|_| ())
+        self.run_unit(&["display-message", "-t", target, message])
     }
 
     fn stash_window(
@@ -268,12 +332,8 @@ impl FloatMux for TmuxCli {
 }
 
 impl Mux for TmuxCli {
-    fn target_string(&self, _tree: &Tree, target: &Target, level: Level) -> String {
-        format::format_target(target, level)
-    }
-
-    fn display_target(&self, tree: &Tree, target: &Target, level: Level) -> String {
-        self.target_string(tree, target, level)
+    fn target_string(&self, target: &Target, level: Level) -> String {
+        target.label(level)
     }
 
     fn kind(&self) -> crate::mux::BackendKind {
@@ -304,7 +364,9 @@ impl Mux for TmuxCli {
     }
 
     fn resolve_pane(&self, target: &str) -> Result<String> {
-        let id = self.run(&["display-message", "-p", "-t", target, "#{pane_id}"])?;
+        let id = self
+            .run(&["display-message", "-p", "-t", target, "#{pane_id}"])
+            .with_context(|| format!("pane not found: {target}"))?;
         let id = id.trim();
         ensure!(id.starts_with('%'), "pane not found: {target}");
         Ok(id.into())
@@ -341,7 +403,7 @@ impl Mux for TmuxCli {
             }
         };
         self.kill_window(placeholder)?;
-        self.run(&["move-window", "-r", "-t", session])?;
+        self.run_unit(&["move-window", "-r", "-t", session])?;
         Ok((session.into(), window))
     }
 
@@ -359,8 +421,7 @@ impl Mux for TmuxCli {
         self.run(&args)?;
         // Ask for the window afterwards: tmux before 3.8 prints nothing for
         // `break-pane -P` when the pane was alone in its window.
-        let window = self.run(&["display-message", "-p", "-t", pane_id, "#{window_id}"])?;
-        Ok(window.trim().into())
+        self.run_line(&["display-message", "-p", "-t", pane_id, "#{window_id}"])
     }
 
     fn float_pane_in_window(
@@ -397,7 +458,7 @@ impl Mux for TmuxCli {
         if let Some(name) = name {
             args.extend(["-s", name]);
         }
-        Ok(self.run(&args)?.trim().into())
+        self.run_line(&args)
     }
 
     fn new_window(&self, session_id: &str, name: Option<&str>) -> Result<String> {
@@ -415,34 +476,45 @@ impl Mux for TmuxCli {
         if let Some(name) = name {
             args.extend(["-n", name]);
         }
-        Ok(self.run(&args)?.trim().into())
+        self.run_line(&args)
     }
 
     fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
-        self.run(&["rename-session", "-t", session_id, name])
-            .map(|_| ())
+        self.run_unit(&["rename-session", "-t", session_id, name])
     }
 
     fn rename_window(&self, window_id: &str, name: &str) -> Result<()> {
-        self.run(&["rename-window", "-t", window_id, name])
-            .map(|_| ())
+        self.run_unit(&["rename-window", "-t", window_id, name])
     }
 
     fn kill_session(&self, session_id: &str) -> Result<()> {
-        self.run(&["kill-session", "-t", session_id]).map(|_| ())
+        self.run_unit(&["kill-session", "-t", session_id])
     }
 
     fn kill_window(&self, window_id: &str) -> Result<()> {
-        self.run(&["kill-window", "-t", window_id]).map(|_| ())
+        self.run_unit(&["kill-window", "-t", window_id])
     }
 
     fn kill_pane(&self, pane_id: &str) -> Result<()> {
-        self.run(&["kill-pane", "-t", pane_id]).map(|_| ())
+        self.run_unit(&["kill-pane", "-t", pane_id])
     }
 
     fn switch_client(&self, target: &str) -> Result<()> {
-        self.run(&["switch-client", "-t", target]).map(|_| ())
+        self.run_unit(&["switch-client", "-t", target])
     }
+}
+
+/// Debug-build-only integration-test hook; release commands always use TIMEOUT.
+/// The hidden PANE_MUX_TEST_TMUX_TIMEOUT_MS variable is not user configuration.
+fn command_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = std::env::var("PANE_MUX_TEST_TMUX_TIMEOUT_MS")
+        && let Ok(milliseconds) = value.parse::<u64>()
+        && milliseconds > 0
+    {
+        return Duration::from_millis(milliseconds);
+    }
+    process::TIMEOUT
 }
 
 /// Suppress only the invoking regular pane, never a popup or an outside process.
@@ -473,8 +545,8 @@ mod tests {
                 (Level::Window, "work:1"),
                 (Level::Pane, "work:1.0"),
             ] {
-                assert_eq!(mux.target_string(&tree, &target, level), expected);
-                assert_eq!(mux.display_target(&tree, &target, level), expected);
+                assert_eq!(mux.target_string(&target, level), expected);
+                assert_eq!(mux.display_target(&target, level), expected);
             }
         }
     }

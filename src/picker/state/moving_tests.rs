@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::{Config, keymap::Keymap, preset},
-    picker::test_fixtures::rex_shaped,
+    picker::test_fixtures::{preset_keymap, rex_shaped},
     tmux::{FakeTmux, sample_tree},
 };
 
@@ -23,7 +23,7 @@ fn fixture() -> (State, FakeTmux) {
 }
 
 fn press(state: &mut State, fake: &FakeTmux, key: &str) -> Option<Exit> {
-    let keymap = Keymap::from_toml(&preset::keymap(), None).unwrap();
+    let keymap = preset_keymap();
     state.handle_key(key.parse().unwrap(), &keymap, fake)
 }
 
@@ -78,9 +78,9 @@ fn rex_refuses_cross_session_pastes_and_keeps_cut() {
         assert_eq!(state.popup, None);
         assert_eq!(state.tree, before);
         assert!(
-            fake.calls()[calls..]
-                .iter()
-                .all(|call| call == "tree" || call.starts_with("capture-pane "))
+            fake.calls()[calls..].iter().all(|call| call == "tree"
+                || call == "current"
+                || call.starts_with("capture-pane "))
         );
     }
 }

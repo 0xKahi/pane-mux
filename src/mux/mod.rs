@@ -2,6 +2,8 @@
 
 pub mod backend;
 pub mod model;
+/// Bounded subprocess execution shared by multiplexer backends.
+pub mod process;
 
 pub use backend::Mux;
 pub use model::{Current, Level, Pane, Session, Target, Tree, Window};

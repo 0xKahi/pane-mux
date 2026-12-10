@@ -63,6 +63,7 @@ struct Block {
     #[serde(default)]
     label: String,
     process_name: Option<String>,
+    creator_name: Option<String>,
     owner: Option<String>,
 }
 
@@ -72,6 +73,21 @@ pub(super) struct SelfBlock {
 }
 
 impl Snapshot {
+    pub(super) fn non_terminal_blocks(&self) -> std::collections::HashSet<String> {
+        self.sessions
+            .iter()
+            .flat_map(|s| &s.windows)
+            .flat_map(|w| &w.layers)
+            .flat_map(|l| &l.blocks)
+            .filter(|b| {
+                b.creator_name
+                    .as_deref()
+                    .is_some_and(|name| name != "com.superlogical.terminal")
+            })
+            .map(|b| b.block_id.clone())
+            .collect()
+    }
+
     pub(super) fn into_tree(self, self_block: Option<&str>) -> (Tree, Option<SelfBlock>) {
         let mut found = None;
         let sessions = self
@@ -155,16 +171,9 @@ impl SessionView {
 }
 
 pub(super) fn pane_location(tree: &Tree, pane: &str) -> Option<Current> {
-    for s in &tree.sessions {
-        for w in &s.windows {
-            if w.panes.iter().any(|p| p.id == pane) {
-                return Some(Current {
-                    session_id: s.id.clone(),
-                    window_id: w.id.clone(),
-                    pane_id: pane.into(),
-                });
-            }
-        }
-    }
-    None
+    tree.find_pane(pane).map(|(session, window, pane)| Current {
+        session_id: session.id.clone(),
+        window_id: window.id.clone(),
+        pane_id: pane.id.clone(),
+    })
 }

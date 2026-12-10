@@ -1,10 +1,13 @@
-use std::{io, process::Command};
+use std::{io, time::Duration};
 
-/// The two ways a Rex invocation can fail before parsing its output.
+use crate::mux::process::{self, ProcessError, TIMEOUT};
+
+/// Failures before parsing a Rex invocation's output.
 #[derive(Debug)]
 pub enum RunnerError {
     Spawn(io::Error),
     Exit(String),
+    Timeout(Duration),
 }
 
 /// Execute Rex with the supplied argv and environment removals.
@@ -16,19 +19,14 @@ pub struct ProcessRunner;
 
 impl Runner for ProcessRunner {
     fn run(&self, args: &[&str], env_remove: &[&str]) -> Result<String, RunnerError> {
-        let mut command = Command::new("rex");
-        command.args(args);
-        for key in env_remove {
-            command.env_remove(key);
-        }
-        let output = command.output().map_err(RunnerError::Spawn)?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(RunnerError::Exit(
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ))
-        }
+        // Give Rex's own 5 s request timeout one second to report its error.
+        process::run("rex", args, env_remove, TIMEOUT + Duration::from_secs(1))
+            .map(|output| output.stdout)
+            .map_err(|error| match error {
+                ProcessError::Spawn(error) => RunnerError::Spawn(error),
+                ProcessError::Exit { stderr, .. } => RunnerError::Exit(stderr),
+                ProcessError::Timeout(timeout) => RunnerError::Timeout(timeout),
+            })
     }
 }
 

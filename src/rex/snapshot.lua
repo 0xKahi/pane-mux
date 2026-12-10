@@ -2,15 +2,39 @@
 -- REX_BLOCK, and REX_CLIENT in the child. Returns one JSON document:
 -- {sessions: [{session_id, label, active_window_id?, windows: [{window_id,
 --   label, focused_block_id?, layers: [{layer_id, kind, state?, blocks: [
---     {block_id, label, flavor, owner?, process_name?}]}]}]}]}
+--     {block_id, label, flavor, creator_name, owner?, process_name?}]}]}]}]}
 -- A '?' field is omitted when unavailable; empty lists serialize as {}.
 -- Layers and their blocks are already in Rex's order (tiled first, then floats).
 
+local listed = rex.call("session.list").sessions or {}
+local ids = {}
+for _, session in ipairs(listed) do
+    ids[#ids + 1] = session.session_id
+end
+if #ids == 0 then
+    return {sessions = {}}
+end
+local ok, bootstrap = pcall(rex.call, "session.bootstrap", {
+    event_scope = "session", attach_session_ids = ids,
+})
+local attached = {}
+if ok and type(bootstrap) == "table" then
+    -- API: [{session = {session_id, label}, view = {...}}], in requested order.
+    attached = bootstrap.attached_sessions or {}
+else
+    -- Older servers do not support bootstrap. A vanished session is harmless.
+    for _, session in ipairs(listed) do
+        local found, reply = pcall(rex.call, "session.attach", {session_id = session.session_id})
+        if found and type(reply) == "table" and type(reply.view) == "table" then
+            attached[#attached + 1] = {session = session, view = reply.view}
+        end
+    end
+end
+
 local sessions = {}
-for _, session in ipairs(rex.call("session.list").sessions or {}) do
-    -- Attach only this CLI connection. The attach response already has the
-    -- session view, so no separate session.view request is needed.
-    local view = rex.call("session.attach", {session_id = session.session_id}).view
+for _, item in ipairs(attached) do
+    local session = item.session
+    local view = item.view
     local windows = {}
     for _, window in ipairs(view.windows or {}) do
         local layers = {}
@@ -21,6 +45,7 @@ for _, session in ipairs(rex.call("session.list").sessions or {}) do
                     block_id = block.block_id,
                     label = block.label,
                     flavor = block.flavor,
+                    creator_name = block.creator_name,
                     owner = block.owner,
                 }
                 if block.creator_name == "com.superlogical.terminal" then

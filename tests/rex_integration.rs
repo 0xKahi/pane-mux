@@ -13,6 +13,46 @@ use pane_mux::{
 };
 use serde_json::Value;
 
+mod common;
+
+#[cfg(unix)]
+#[test]
+fn rex_process_timeout_exits_two_before_terminal_setup() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = common::TempDir::new();
+    // A hung CLI, not a hanging or modified shared Rex server.
+    dir.write("rex", "#!/bin/sh\nexec /bin/sleep 30\n");
+    fs::set_permissions(dir.0.join("rex"), fs::Permissions::from_mode(0o755)).unwrap();
+    let start = Instant::now();
+    let mut child = dir
+        .command()
+        .env("PATH", &dir.0)
+        .env("PANE_MUX_BACKEND", "rex")
+        .env("REX_SERVER", "fixture")
+        .env("REX_BLOCK", "block:fixture")
+        .arg("switch-session")
+        .spawn()
+        .unwrap();
+    let output = loop {
+        if child.try_wait().unwrap().is_some() {
+            break child.wait_with_output().unwrap();
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Rex timeout failed to bound CLI startup");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("rex timed out after 6s"), "{stderr}");
+    assert!(!stderr.contains("\x1b[?1049h"));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
 const UNSCOPED: &[&str] = &["REX_SESSION", "REX_BLOCK", "REX_CLIENT"];
 
 struct Sessions {
@@ -88,10 +128,79 @@ fn strip_csi(text: &str) -> String {
 }
 
 #[test]
-fn live_rex_preview_shows_only_visible_screen() {
-    if std::env::var("PANE_MUX_REX_TESTS").as_deref() != Ok("1") {
-        return;
+#[ignore = "needs a running Rex server in REX_SERVER"]
+fn live_rex_lua_fixtures_cover_capture_paths() {
+    let server = std::env::var("REX_SERVER").expect("set REX_SERVER");
+    let rex = RexCli::with_runner(Some(server), None, ProcessRunner);
+    let capture_script = format!(
+        "local function run_capture(rex)\n{}\nend\n{}",
+        include_str!("../src/rex/capture.lua"),
+        include_str!("../src/rex/fixtures/capture_paths_test.lua")
+    );
+    let captures = json(&rex, &["do", "-e", &capture_script, "--json"]);
+    assert_eq!(
+        captures[0]["capture"],
+        serde_json::json!({
+            "rows":0,"content":"screen 1\nscreen 2\n","partial":false
+        })
+    );
+    assert_eq!(captures[0]["calls"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        captures[1]["capture"],
+        serde_json::json!({
+            "rows":2,"content":"cut line\nscreen 1\nscreen 2\n","partial":true
+        })
+    );
+    assert_eq!(captures[1]["calls"].as_array().unwrap().len(), 5);
+
+    for index in [2, 3] {
+        assert_eq!(
+            captures[index]["capture"],
+            serde_json::json!({
+                "rows":2,"content":"history\nscreen 1\nscreen 2\n","partial":false
+            })
+        );
+        assert_eq!(captures[index]["calls"].as_array().unwrap().len(), 3);
     }
+}
+
+#[test]
+#[ignore = "needs a running Rex server in REX_SERVER"]
+fn live_rex_lua_fixtures_cover_bootstrap_fallbacks() {
+    let server = std::env::var("REX_SERVER").expect("set REX_SERVER");
+    let rex = RexCli::with_runner(Some(server), None, ProcessRunner);
+    let snapshot_script = format!(
+        "local function run_snapshot(rex)\n{}\nend\n{}",
+        include_str!("../src/rex/snapshot.lua"),
+        include_str!("../src/rex/fixtures/snapshot_bootstrap_test.lua")
+    );
+    let snapshots = json(&rex, &["do", "-e", &snapshot_script, "--json"]);
+    assert_eq!(snapshots[0]["snapshot"], snapshots[1]["snapshot"]);
+    let sessions = snapshots[0]["snapshot"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["session_id"], "second");
+    assert_eq!(sessions[1]["session_id"], "first");
+    let blocks = &sessions[0]["windows"][0]["layers"][0]["blocks"];
+    assert_eq!(blocks[0]["process_name"], "vim");
+    assert_eq!(blocks[1]["creator_name"], "com.superlogical.tunnel");
+    assert!(
+        sessions[1]["windows"][0]["layers"][0]["blocks"][0]
+            .get("process_name")
+            .is_none()
+    );
+    assert_eq!(snapshots[0]["calls"].as_array().unwrap().len(), 4);
+    assert_eq!(snapshots[1]["calls"].as_array().unwrap().len(), 7);
+    for index in [2, 3] {
+        assert_eq!(snapshots[index]["snapshot"], snapshots[0]["snapshot"]);
+        assert_eq!(snapshots[index]["calls"].as_array().unwrap().len(), 7);
+    }
+    assert_eq!(snapshots[4]["snapshot"], serde_json::json!({"sessions":{}}));
+    assert_eq!(snapshots[4]["calls"], serde_json::json!(["session.list"]));
+}
+
+#[test]
+#[ignore = "needs a running Rex server in REX_SERVER"]
+fn live_rex_preview_shows_only_visible_screen() {
     let server = std::env::var("REX_SERVER").expect("set REX_SERVER to a running Rex server");
     assert!(!server.trim().is_empty(), "REX_SERVER must not be blank");
     let mut sessions = Sessions {
@@ -154,10 +263,8 @@ fn live_rex_preview_shows_only_visible_screen() {
 }
 
 #[test]
+#[ignore = "needs a running Rex server in REX_SERVER"]
 fn live_rex_tree_targets_moves_and_cross_session_refusal() {
-    if std::env::var("PANE_MUX_REX_TESTS").as_deref() != Ok("1") {
-        return;
-    }
     let server = std::env::var("REX_SERVER").expect("set REX_SERVER to a running Rex server");
     assert!(!server.trim().is_empty(), "REX_SERVER must not be blank");
     let mut sessions = Sessions {
@@ -229,20 +336,14 @@ fn live_rex_tree_targets_moves_and_cross_session_refusal() {
         rex.suppressed_pane(),
     );
     let target = state.cut_target().unwrap();
-    for (level, prefix, id, display) in [
-        (Level::Session, "session:", a.as_str(), label.clone()),
-        (
-            Level::Window,
-            "window:",
-            source.id.as_str(),
-            format!("{label}:1"),
-        ),
-        (Level::Pane, "block:", block, format!("{label}:1.2")),
+    for (level, id, display) in [
+        (Level::Session, a.as_str(), label.clone()),
+        (Level::Window, source.id.as_str(), format!("{label}:1")),
+        (Level::Pane, block, format!("{label}:1.2")),
     ] {
-        let output = rex.target_string(&tree, &target, level);
-        assert!(output.starts_with(prefix));
+        let output = rex.target_string(&target, level);
         assert_eq!(output, id);
-        assert_eq!(rex.display_target(&tree, &target, level), display);
+        assert_eq!(rex.display_target(&target, level), display);
     }
 
     let moved_window = rex

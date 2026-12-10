@@ -33,11 +33,29 @@ pub enum InputPurpose {
     },
 }
 
+impl InputPurpose {
+    pub fn title(&self) -> &'static str {
+        match self {
+            InputPurpose::Find {
+                previous: false, ..
+            } => "Find next:",
+            InputPurpose::Find { previous: true, .. } => "Find previous:",
+            InputPurpose::CreateSession => "New session name:",
+            InputPurpose::PasteSession { .. } => "Paste into new session:",
+            InputPurpose::PasteSessionWindow { .. } | InputPurpose::PasteWindow { .. } => {
+                "Paste into new window:"
+            }
+            InputPurpose::CreateWindow { .. } => "New window name:",
+            InputPurpose::RenameSession { .. } => "Rename session:",
+            InputPurpose::RenameWindow { .. } => "Rename window:",
+        }
+    }
+}
+
 /// One modal popup. Which-key suggestions are tracked separately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
     Input {
-        title: String,
         value: String,
         purpose: InputPurpose,
     },
