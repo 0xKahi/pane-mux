@@ -72,6 +72,58 @@ pub fn render(
     popup::render(frame, areas.main, state, theme);
 }
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Picker,
+    Input,
+    Confirm,
+    Help,
+    Which,
+}
+
+impl Mode {
+    fn of(state: &State) -> Self {
+        if state.which.is_some() {
+            Self::Which
+        } else {
+            match state.popup {
+                Some(Popup::Input { .. }) => Self::Input,
+                Some(Popup::Confirm { .. }) => Self::Confirm,
+                Some(Popup::Help { .. }) => Self::Help,
+                None => Self::Picker,
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Picker => "picker",
+            Self::Input => "input",
+            Self::Confirm => "confirm",
+            Self::Help => "help",
+            Self::Which => "which",
+        }
+    }
+
+    fn style(self, theme: &Theme) -> Style {
+        Style::from(match self {
+            Self::Input => &theme.mode.input,
+            Self::Confirm => &theme.mode.confirm,
+            _ => &theme.mode.normal,
+        })
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Input => "Enter submit · Esc cancel",
+            Self::Confirm => "y confirm · n cancel",
+            Self::Help => "↑/↓ scroll · q close",
+            Self::Which => "next key · Esc cancel",
+            Self::Picker => "Enter select · q quit · ? help",
+        }
+    }
+}
+
 fn status(frame: &mut Frame, area: Rect, state: &State, mux: &dyn Mux, theme: &Theme) {
     if let Some(message) = &state.message {
         frame.render_widget(
@@ -81,16 +133,7 @@ fn status(frame: &mut Frame, area: Rect, state: &State, mux: &dyn Mux, theme: &T
         );
         return;
     }
-    let (mode, style) = if state.which.is_some() {
-        ("which", &theme.mode.normal)
-    } else {
-        match state.popup {
-            Some(Popup::Input { .. }) => ("input", &theme.mode.input),
-            Some(Popup::Confirm { .. }) => ("confirm", &theme.mode.confirm),
-            Some(Popup::Help { .. }) => ("help", &theme.mode.normal),
-            None => ("picker", &theme.mode.normal),
-        }
-    };
+    let mode = Mode::of(state);
     let level = match state.focus {
         Level::Session => "session",
         Level::Window => "window",
@@ -101,16 +144,10 @@ fn status(frame: &mut Frame, area: Rect, state: &State, mux: &dyn Mux, theme: &T
         .map(|t| mux.display_target(&t, state.focus))
         .unwrap_or_default();
     let line = Line::from(vec![
-        Span::styled(format!(" {mode} "), Style::from(style)),
+        Span::styled(format!(" {} ", mode.label()), mode.style(theme)),
         Span::styled(format!(" {level} "), Style::from(&theme.status.label)),
         Span::styled(format!("{target}  "), Style::from(&theme.status.message)),
-        Span::raw(match mode {
-            "input" => "Enter submit · Esc cancel",
-            "confirm" => "y confirm · n cancel",
-            "help" => "↑/↓ scroll · q close",
-            "which" => "next key · Esc cancel",
-            _ => "Enter select · q quit · ? help",
-        }),
+        Span::raw(mode.hint()),
     ]);
     frame.render_widget(
         Paragraph::new(line).style(Style::from(&theme.status.overall)),

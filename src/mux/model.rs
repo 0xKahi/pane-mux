@@ -119,7 +119,7 @@ impl Pane {
 }
 
 /// The specificity of a printed target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 pub enum Level {
     Session,
     Window,

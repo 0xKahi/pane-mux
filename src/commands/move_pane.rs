@@ -24,9 +24,15 @@ pub fn options(target: Option<&str>, tmux: &dyn Mux, inside_tmux: bool) -> Resul
     })
 }
 
+fn options_with_tree(target: Option<&str>, tmux: &dyn Mux) -> Result<PickerOptions> {
+    let mut options = options(target, tmux, tmux.in_client())?;
+    options.prefetched_tree = Some(tmux.tree()?);
+    Ok(options)
+}
+
 /// Only a completed paste is successful; cancelling never moves anything.
 pub fn run(target: Option<&str>, tmux: &dyn Mux, loaded: &Loaded) -> Result<Outcome> {
-    let options = options(target, tmux, tmux.in_client())?;
+    let options = options_with_tree(target, tmux)?;
     Ok(match picker::run(options, tmux, loaded)? {
         Exit::Moved => Outcome::Done,
         Exit::Cancel | Exit::Pick { .. } => Outcome::Cancelled,
@@ -62,6 +68,20 @@ mod tests {
         let message = format!("{error:#}");
         assert_eq!(message, "pane not found: missing");
         assert_eq!(message.matches("pane not found").count(), 1);
+    }
+
+    #[test]
+    fn move_pane_prefetch_is_consumed_without_another_tree_call() {
+        let fake = FakeTmux::new(sample_tree(&["work"]));
+        let options = options_with_tree(Some("work:0.0"), &fake).unwrap();
+        let tree_calls = || fake.calls().iter().filter(|call| *call == "tree").count();
+        assert_eq!(tree_calls(), 1);
+        assert!(options.prefetched_tree.is_some());
+        let state = crate::picker::State::load(options, &fake, None).unwrap();
+        assert_eq!(tree_calls(), 1);
+        assert!(state.options.prefetched_tree.is_none());
+        assert_eq!(state.cut.as_deref(), Some("%0"));
+        assert_eq!(state.session.as_deref(), Some("$0"));
     }
 
     #[test]

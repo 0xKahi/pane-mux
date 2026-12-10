@@ -710,6 +710,26 @@ fn wide_caps_reserve_display_width_and_plain_highlight_uses_spaces() {
 }
 
 #[test]
+fn current_marker_moves_after_refresh() {
+    let (mut state, fake, theme, config, _) = fixture();
+    let terminal = draw(&mut state, &fake, &theme, &config);
+    let area = layout::areas(Rect::new(0, 0, 80, 24), &config).columns[0];
+    let current = (area.x + 3, area.y + 1);
+    let next = (area.x + 3, area.y + 2);
+    assert_eq!(terminal.backend().buffer()[current].symbol(), "*");
+    assert_eq!(terminal.backend().buffer()[next].symbol(), " ");
+    let fake = fake.with_current(Current {
+        session_id: "$1".into(),
+        window_id: "@1".into(),
+        pane_id: "%1".into(),
+    });
+    assert!(state.refresh(&fake).unwrap());
+    let terminal = draw(&mut state, &fake, &theme, &config);
+    assert_eq!(terminal.backend().buffer()[current].symbol(), " ");
+    assert_eq!(terminal.backend().buffer()[next].symbol(), "*");
+}
+
+#[test]
 fn unhovered_current_marker_is_magenta_but_name_keeps_base_colour() {
     let (mut state, fake, theme, config, keymap) = fixture();
     press(&mut state, &fake, &keymap, "j");

@@ -2,8 +2,10 @@
 
 use std::{cmp::Reverse, collections::HashMap, time::Instant};
 
+use ansi_to_tui::IntoText;
 use anyhow::Result;
 use crossterm::event::KeyCode;
+use ratatui::text::Text;
 
 use super::{
     REFRESH_TICK,
@@ -29,16 +31,47 @@ pub enum Exit {
     Moved,
 }
 
-/// Raw ANSI preview text and its top-line offset.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Raw preview, cached ANSI text, and the top-line offset.
+#[derive(Debug, Clone, Default)]
 pub struct Preview {
     pub pane_id: Option<String>,
-    pub content: String,
+    content: String,
     pub scroll: u16,
+    parsed: Text<'static>,
 }
 
+impl Preview {
+    pub fn text(&self) -> &Text<'static> {
+        &self.parsed
+    }
+
+    fn set_content(&mut self, content: String) -> bool {
+        if self.content == content {
+            return false;
+        }
+        self.parsed = content
+            .as_bytes()
+            .into_text()
+            .unwrap_or_else(|_| Text::raw("(unable to decode pane preview)"));
+        self.content = content;
+        true
+    }
+}
+
+impl PartialEq for Preview {
+    fn eq(&self, other: &Self) -> bool {
+        self.pane_id == other.pane_id
+            && self.content == other.content
+            && self.scroll == other.scroll
+    }
+}
+
+impl Eq for Preview {}
+
 /// Owned UI state. Rendering only needs an immutable reference.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+// Cloning is only available for test assertions, never for production refreshes.
+#[cfg_attr(test, derive(Clone))]
 pub struct State {
     pub options: PickerOptions,
     pub cut: Option<String>,
@@ -121,16 +154,19 @@ impl State {
         previous.or_else(|| sessions.first()).map(|s| s.id.clone())
     }
 
-    /// Load initial server data. Startup errors propagate to the command.
+    /// Load server data; a failed first capture is shown without aborting startup.
     pub fn load(
-        options: PickerOptions,
+        mut options: PickerOptions,
         tmux: &dyn Mux,
         suppressed_pane: Option<String>,
     ) -> Result<Self> {
-        let mut tree = tmux.tree()?;
+        let mut tree = match options.prefetched_tree.take() {
+            Some(tree) => tree,
+            None => tmux.tree()?,
+        };
         sort_backend_names(&mut tree, options.order, tmux.kind());
         let mut state = Self::new(options, tree, tmux.current()?, suppressed_pane);
-        state.update_preview(tmux)?;
+        state.preview_or_message(tmux);
         Ok(state)
     }
 
@@ -313,7 +349,15 @@ impl State {
     }
 
     fn refresh_at(&mut self, tmux: &dyn Mux, now: Instant) -> Result<bool> {
-        let mut before = self.clone();
+        let before = (
+            self.session.clone(),
+            self.window.clone(),
+            self.pane.clone(),
+            self.cut.clone(),
+            self.message.clone(),
+            self.preview.pane_id.clone(),
+            self.preview.scroll,
+        );
         let levels = [Level::Session, Level::Window, Level::Pane];
         let positions = levels.map(|level| {
             self.ids(level)
@@ -321,7 +365,11 @@ impl State {
                 .position(|id| Some(id) == self.cursor(level).as_ref())
                 .unwrap_or(0)
         });
-        self.tree = tmux.tree()?;
+        let tree = tmux.tree()?;
+        let current = tmux.current()?;
+        let mut changed = self.current != current;
+        self.current = current;
+        let old_tree = std::mem::replace(&mut self.tree, tree);
         sort_backend_names(&mut self.tree, self.options.order, tmux.kind());
         self.stash_counts = self.tree.stash_counts();
         if self.cut.is_some() && self.cut_target().is_none() {
@@ -336,21 +384,30 @@ impl State {
                 self.select(level, id);
             }
         }
-        self.update_preview_at(tmux, now)?;
-        // Changing only the capture timestamp doesn't require a redraw.
-        before.last_capture = self.last_capture;
-        Ok(*self != before)
+        changed |= self.tree != old_tree;
+        changed |= self.update_preview_at(tmux, now)?;
+        let after = (
+            self.session.clone(),
+            self.window.clone(),
+            self.pane.clone(),
+            self.cut.clone(),
+            self.message.clone(),
+            self.preview.pane_id.clone(),
+            self.preview.scroll,
+        );
+        Ok(changed || before != after)
     }
 
-    fn update_preview(&mut self, tmux: &dyn Mux) -> Result<()> {
+    fn update_preview(&mut self, tmux: &dyn Mux) -> Result<bool> {
         self.update_preview_at(tmux, Instant::now())
     }
 
-    fn update_preview_at(&mut self, tmux: &dyn Mux, now: Instant) -> Result<()> {
+    fn update_preview_at(&mut self, tmux: &dyn Mux, now: Instant) -> Result<bool> {
+        let mut changed = false;
         let pane_id = self.selected_pane().map(|p| p.id.clone());
         if self.preview.pane_id != pane_id {
             self.preview.scroll = 0;
-            self.preview.content.clear();
+            changed |= self.preview.set_content(String::new());
             self.preview.pane_id = pane_id.clone();
             self.last_capture = None;
         }
@@ -363,17 +420,24 @@ impl State {
                         .last_capture
                         .is_none_or(|last| now.duration_since(last) >= interval)
                 {
-                    self.preview.content = tmux.capture(&id)?;
+                    let content = match tmux.capture(&id) {
+                        Ok(content) => content,
+                        Err(error) => {
+                            self.preview.set_content(format!("Error: {error:#}"));
+                            return Err(error);
+                        }
+                    };
+                    changed |= self.preview.set_content(content);
                     self.last_capture = Some(now);
                 }
             }
             _ => {
-                self.preview.content.clear();
+                changed |= self.preview.set_content(String::new());
                 self.last_capture = None;
             }
         }
         self.clamp_scroll();
-        Ok(())
+        Ok(changed)
     }
 
     fn clamp_scroll(&mut self) {
@@ -453,6 +517,30 @@ impl State {
                     self.message = None;
                 }
             }
+            Action::Arrow(_) | Action::Focus(_) | Action::Seek(_) => self.apply_focus(action, tmux),
+            Action::Find { .. } | Action::FindArrow { .. } => self.apply_find(action, tmux),
+            Action::Cut if self.popup.is_none() => self.cut_pane(),
+            Action::Paste if self.popup.is_none() => match self.paste(tmux) {
+                Ok(exit) => return exit,
+                Err(error) => self.message = Some(error.to_string()),
+            },
+            Action::Create
+            | Action::Rename
+            | Action::Remove
+            | Action::Help
+            | Action::Close { .. }
+            | Action::Backspace
+            | Action::KillWord
+            | Action::KillBol => {
+                return self.apply_edit(action, tmux);
+            }
+            Action::Cut | Action::Paste => {}
+        }
+        None
+    }
+
+    fn apply_focus(&mut self, action: &Action, tmux: &dyn Mux) {
+        match action {
             Action::Arrow(step) => {
                 if let Some(Popup::Help { cursor, chords }) = &mut self.popup {
                     *cursor = moved(*cursor, chords.len(), *step, self.list_height);
@@ -491,14 +579,14 @@ impl State {
                     (i32::from(self.preview.scroll) + delta).clamp(0, i32::from(u16::MAX)) as u16;
                 self.clamp_scroll();
             }
+            _ => {}
+        }
+    }
+
+    fn apply_find(&mut self, action: &Action, tmux: &dyn Mux) {
+        match action {
             Action::Find { previous, case } => {
                 self.popup = Some(Popup::Input {
-                    title: if *previous {
-                        "Find previous:"
-                    } else {
-                        "Find next:"
-                    }
-                    .into(),
                     value: String::new(),
                     purpose: InputPurpose::Find {
                         previous: *previous,
@@ -511,11 +599,12 @@ impl State {
                     self.find_jump(finder.clone(), *previous, false, tmux);
                 }
             }
-            Action::Cut if self.popup.is_none() => self.cut_pane(),
-            Action::Paste if self.popup.is_none() => match self.paste(tmux) {
-                Ok(exit) => return exit,
-                Err(error) => self.message = Some(error.to_string()),
-            },
+            _ => {}
+        }
+    }
+
+    fn apply_edit(&mut self, action: &Action, tmux: &dyn Mux) -> Option<Exit> {
+        match action {
             Action::Create => self.open_input(false),
             Action::Rename => self.open_input(true),
             Action::Remove => self.open_confirm(tmux),
@@ -543,19 +632,19 @@ impl State {
                         }
                         Action::KillBol => value.clear(),
                         Action::KillWord => {
-                            while value.ends_with(char::is_whitespace) {
-                                value.pop();
-                            }
-                            while !value.is_empty() && !value.ends_with(char::is_whitespace) {
-                                value.pop();
-                            }
+                            let end = value.trim_end().len();
+                            let start =
+                                value[..end].rfind(char::is_whitespace).map_or(0, |index| {
+                                    index + value[index..].chars().next().unwrap().len_utf8()
+                                });
+                            value.truncate(start);
                         }
                         _ => {}
                     }
                     self.input_changed(tmux);
                 }
             }
-            Action::Focus(_) | Action::Cut | Action::Paste => {}
+            _ => {}
         }
         None
     }
@@ -651,11 +740,7 @@ impl State {
             }
             (Level::Pane, _) => return,
         };
-        self.popup = Some(Popup::Input {
-            title: if rename { "Rename" } else { "Create" }.into(),
-            value,
-            purpose,
-        });
+        self.popup = Some(Popup::Input { value, purpose });
     }
 
     /// The cut target is derived from stable ids every frame, not cached indexes.
@@ -745,12 +830,6 @@ impl State {
         };
         self.message = None;
         self.popup = Some(Popup::Input {
-            title: if self.focus == Level::Session {
-                "Session name"
-            } else {
-                "Window name"
-            }
-            .into(),
             value: String::new(),
             purpose,
         });
@@ -824,7 +903,6 @@ impl State {
                     InputPurpose::PasteSession { pane_id } => {
                         self.require_pane(&pane_id, tmux)?;
                         self.popup = Some(Popup::Input {
-                            title: "Window name".into(),
                             value: String::new(),
                             purpose: InputPurpose::PasteSessionWindow {
                                 pane_id,

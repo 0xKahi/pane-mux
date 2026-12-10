@@ -10,117 +10,120 @@ use ratatui::{
 
 use crate::{
     config::{Theme, keymap::Key},
-    picker::{InputPurpose, Popup, State},
+    picker::{Popup, State},
 };
 
 pub(super) fn render(frame: &mut Frame, area: Rect, state: &State, theme: &Theme) {
     if let Some(popup) = &state.popup {
         match popup {
             Popup::Input { value, purpose, .. } => {
-                let title = match purpose {
-                    InputPurpose::Find {
-                        previous: false, ..
-                    } => "Find next:",
-                    InputPurpose::Find { previous: true, .. } => "Find previous:",
-                    InputPurpose::CreateSession => "New session name:",
-                    InputPurpose::PasteSession { .. } => "Paste into new session:",
-                    InputPurpose::PasteSessionWindow { .. } | InputPurpose::PasteWindow { .. } => {
-                        "Paste into new window:"
-                    }
-                    InputPurpose::CreateWindow { .. } => "New window name:",
-                    InputPurpose::RenameSession { .. } => "Rename session:",
-                    InputPurpose::RenameWindow { .. } => "Rename window:",
-                }
-                .to_string();
-                input(frame, area, &title, value, theme);
+                input(frame, area, purpose.title(), value, theme);
             }
             Popup::Confirm { title, body, .. } => {
-                let area = centered(area, 60, 5);
-                frame.render_widget(Clear, area);
-                let block = Block::bordered()
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::from(&theme.confirm.border))
-                    .title(Line::styled(
-                        title.clone(),
-                        Style::from(&theme.confirm.title),
-                    ));
-                let text = format!("{body}  y/n");
-                frame.render_widget(
-                    Paragraph::new(text)
-                        .style(Style::from(&theme.confirm.body))
-                        .block(block),
-                    area,
-                );
+                confirm(frame, area, title, body, theme);
             }
             Popup::Help { cursor, chords } => {
-                let area = centered(area, 72, area.height.saturating_sub(2));
-                frame.render_widget(Clear, area);
-                let items: Vec<ListItem> = chords
-                    .iter()
-                    .map(|chord| {
-                        ListItem::new(Line::from(vec![
-                            Span::styled(
-                                format!("{:<18}", keys(&chord.on)),
-                                Style::from(&theme.help.on),
-                            ),
-                            Span::styled(
-                                chord.desc.clone().unwrap_or_default(),
-                                Style::from(&theme.help.desc),
-                            ),
-                        ]))
-                    })
-                    .collect();
-                let block = Block::bordered()
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::from(&theme.help.border))
-                    .title(Line::styled(
-                        "Help — picker bindings",
-                        Style::from(&theme.help.title),
-                    ));
-                let list = List::new(items)
-                    .block(block)
-                    .highlight_style(Style::from(&theme.help.hovered));
-                let mut selection = ListState::default().with_selected(Some(*cursor));
-                frame.render_stateful_widget(list, area, &mut selection);
+                help(frame, area, *cursor, chords, theme);
             }
         }
     }
     // Which has highest priority and is drawn last, even above another popup.
     if let Some(which) = &state.which {
-        let height = which
-            .candidates
-            .len()
-            .saturating_add(2)
-            .min(usize::from(area.height)) as u16;
-        let popup_area = Rect::new(
-            area.x,
-            area.bottom().saturating_sub(height),
-            area.width,
-            height,
-        );
-        frame.render_widget(Clear, popup_area);
-        let lines: Vec<Line> = which
-            .candidates
-            .iter()
-            .map(|chord| {
-                Line::from(vec![
-                    Span::styled(
-                        keys(chord.on.get(which.times..).unwrap_or_default()),
-                        Style::from(&theme.which.key),
-                    ),
-                    Span::styled(" → ", Style::from(&theme.which.separator)),
-                    Span::styled(
-                        chord.desc.clone().unwrap_or_default(),
-                        Style::from(&theme.which.desc),
-                    ),
-                ])
-            })
-            .collect();
-        let block = Block::bordered()
-            .border_style(Style::from(&theme.which.border))
-            .title("Which key?");
-        frame.render_widget(Paragraph::new(lines).block(block), popup_area);
+        suggestions(frame, area, which, theme);
     }
+}
+
+fn confirm(frame: &mut Frame, area: Rect, title: &str, body: &str, theme: &Theme) {
+    let area = centered(area, 60, 5);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::from(&theme.confirm.border))
+        .title(Line::styled(
+            title.to_string(),
+            Style::from(&theme.confirm.title),
+        ));
+    let text = format!("{body}  y/n");
+    frame.render_widget(
+        Paragraph::new(text)
+            .style(Style::from(&theme.confirm.body))
+            .block(block),
+        area,
+    );
+}
+
+fn help(
+    frame: &mut Frame,
+    area: Rect,
+    cursor: usize,
+    chords: &[crate::config::keymap::Chord],
+    theme: &Theme,
+) {
+    let area = centered(area, 72, area.height.saturating_sub(2));
+    frame.render_widget(Clear, area);
+    let items: Vec<ListItem> = chords
+        .iter()
+        .map(|chord| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{:<18}", keys(&chord.on)),
+                    Style::from(&theme.help.on),
+                ),
+                Span::styled(
+                    chord.desc.clone().unwrap_or_default(),
+                    Style::from(&theme.help.desc),
+                ),
+            ]))
+        })
+        .collect();
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::from(&theme.help.border))
+        .title(Line::styled(
+            "Help — picker bindings",
+            Style::from(&theme.help.title),
+        ));
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::from(&theme.help.hovered));
+    let mut selection = ListState::default().with_selected(Some(cursor));
+    frame.render_stateful_widget(list, area, &mut selection);
+}
+
+fn suggestions(frame: &mut Frame, area: Rect, which: &crate::picker::which::Which, theme: &Theme) {
+    let height = which
+        .candidates
+        .len()
+        .saturating_add(2)
+        .min(usize::from(area.height)) as u16;
+    let popup_area = Rect::new(
+        area.x,
+        area.bottom().saturating_sub(height),
+        area.width,
+        height,
+    );
+    frame.render_widget(Clear, popup_area);
+    let lines: Vec<Line> = which
+        .candidates
+        .iter()
+        .map(|chord| {
+            Line::from(vec![
+                Span::styled(
+                    keys(chord.on.get(which.times..).unwrap_or_default()),
+                    Style::from(&theme.which.key),
+                ),
+                Span::styled(" → ", Style::from(&theme.which.separator)),
+                Span::styled(
+                    chord.desc.clone().unwrap_or_default(),
+                    Style::from(&theme.which.desc),
+                ),
+            ])
+        })
+        .collect();
+    let block = Block::bordered()
+        .border_style(Style::from(&theme.which.border))
+        .title("Which key?");
+    frame.render_widget(Paragraph::new(lines).block(block), popup_area);
 }
 
 fn input(frame: &mut Frame, area: Rect, title: &str, value: &str, theme: &Theme) {
