@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 
 use super::{
     BackendKind,
@@ -14,9 +14,11 @@ use super::{
 pub trait Mux {
     fn tree(&self) -> Result<Tree>;
     /// Format a target for command output and client switching.
-    fn target_string(&self, tree: &Tree, target: &Target, level: Level) -> String;
+    fn target_string(&self, target: &Target, level: Level) -> String;
     /// Format a target for display in the picker.
-    fn display_target(&self, tree: &Tree, target: &Target, level: Level) -> String;
+    fn display_target(&self, target: &Target, level: Level) -> String {
+        target.label(level)
+    }
     /// Which multiplexer this backend drives, for backend-specific wording.
     fn kind(&self) -> BackendKind;
     /// How often the picker re-captures an unchanged preview.
@@ -32,6 +34,20 @@ pub trait Mux {
     fn capture(&self, pane_id: &str) -> Result<String>;
     fn current(&self) -> Result<Option<Current>>;
     fn resolve_pane(&self, target: &str) -> Result<String>;
+    /// Resolve an explicit target, or the current pane when inside a client.
+    /// Backend resolution errors are returned unchanged.
+    fn resolve_or_current(&self, target: Option<&str>, inside: bool) -> Result<String> {
+        match target {
+            Some(target) => self.resolve_pane(target),
+            None => {
+                ensure!(inside, "a target is required outside tmux or Rex");
+                Ok(self
+                    .current()?
+                    .context("could not determine current pane")?
+                    .pane_id)
+            }
+        }
+    }
     fn move_pane_to_new_session(
         &self,
         pane_id: &str,

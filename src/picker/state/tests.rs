@@ -706,7 +706,7 @@ fn navigation_next_previous_top_bottom_pages_and_offsets() {
 }
 
 fn preview_title(state: &State, fake: &FakeTmux) -> String {
-    fake.display_target(&state.tree, &state.preview_target().unwrap(), Level::Pane)
+    fake.display_target(&state.preview_target().unwrap(), Level::Pane)
 }
 
 #[test]
@@ -879,15 +879,10 @@ fn removed_window_and_pane_clamp_without_losing_parent() {
 }
 
 fn pick(state: &mut State, fake: &FakeTmux) -> String {
-    let Some(Exit::Pick {
-        target,
-        level,
-        tree,
-    }) = key(state, fake, "<Enter>")
-    else {
+    let Some(Exit::Pick { target, level }) = key(state, fake, "<Enter>") else {
         panic!("expected a pick");
     };
-    fake.target_string(&tree, &target, level)
+    fake.target_string(&target, level)
 }
 
 #[test]
@@ -900,10 +895,7 @@ fn targets_without_children_keep_zero_display_indexes() {
     let target = state.hovered().unwrap();
     assert_eq!(target.window_id.as_deref(), Some("@10"));
     assert_eq!(target.pane_id, None);
-    assert_eq!(
-        fake.target_string(&state.tree, &target, Level::Pane),
-        "work:1.0"
-    );
+    assert_eq!(fake.target_string(&target, Level::Pane), "work:1.0");
 
     key(&mut state, &fake, "h");
     state.tree.sessions[0].windows.clear();
@@ -911,10 +903,7 @@ fn targets_without_children_keep_zero_display_indexes() {
     assert_eq!(target.session_id, "$0");
     assert_eq!(target.window_id, None);
     assert_eq!(target.pane_id, None);
-    assert_eq!(
-        fake.target_string(&state.tree, &target, Level::Pane),
-        "work:0.0"
-    );
+    assert_eq!(fake.target_string(&target, Level::Pane), "work:0.0");
 }
 
 #[test]

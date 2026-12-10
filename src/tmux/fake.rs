@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use crate::mux::{BackendKind, Current, Level, Mux, Pane, Session, Target, Tree, Window};
 
 use super::{
-    FloatMux, format,
+    FloatMux,
     model::{FloatGeometry, FloatPane},
 };
 
@@ -584,12 +584,8 @@ impl FloatMux for FakeTmux {
 }
 
 impl Mux for FakeTmux {
-    fn target_string(&self, _tree: &Tree, target: &Target, level: Level) -> String {
-        format::format_target(target, level)
-    }
-
-    fn display_target(&self, tree: &Tree, target: &Target, level: Level) -> String {
-        self.target_string(tree, target, level)
+    fn target_string(&self, target: &Target, level: Level) -> String {
+        target.label(level)
     }
 
     fn kind(&self) -> BackendKind {

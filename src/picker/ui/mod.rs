@@ -52,10 +52,7 @@ pub fn render(
         areas.header,
     );
     if let Some(target) = state.cut_target() {
-        let badge = format!(
-            " cut {} ",
-            mux.display_target(&state.tree, &target, Level::Pane)
-        );
+        let badge = format!(" cut {} ", mux.display_target(&target, Level::Pane));
         let width = Span::raw(&badge)
             .width()
             .min(usize::from(areas.header.width)) as u16;
@@ -101,7 +98,7 @@ fn status(frame: &mut Frame, area: Rect, state: &State, mux: &dyn Mux, theme: &T
     };
     let target = state
         .hovered()
-        .map(|t| mux.display_target(&state.tree, &t, state.focus))
+        .map(|t| mux.display_target(&t, state.focus))
         .unwrap_or_default();
     let line = Line::from(vec![
         Span::styled(format!(" {mode} "), Style::from(style)),

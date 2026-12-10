@@ -9,6 +9,35 @@ pub struct Tree {
 }
 
 impl Tree {
+    /// Find a session by stable id, preserving snapshot order.
+    pub fn find_session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    /// Find a window by stable id, returning its owning session too.
+    pub fn find_window(&self, id: &str) -> Option<(&Session, &Window)> {
+        self.sessions.iter().find_map(|session| {
+            session
+                .windows
+                .iter()
+                .find(|window| window.id == id)
+                .map(|window| (session, window))
+        })
+    }
+
+    /// Find a pane by stable id, returning its owning session and window too.
+    pub fn find_pane(&self, id: &str) -> Option<(&Session, &Window, &Pane)> {
+        self.sessions.iter().find_map(|session| {
+            session.windows.iter().find_map(|window| {
+                window
+                    .panes
+                    .iter()
+                    .find(|pane| pane.id == id)
+                    .map(|pane| (session, window, pane))
+            })
+        })
+    }
+
     /// Count floating stash contents by the stable id of their source window.
     pub fn stash_counts(&self) -> HashMap<String, usize> {
         let mut counts = HashMap::new();
@@ -108,6 +137,17 @@ pub struct Target {
     pub pane_index: u32,
 }
 
+impl Target {
+    /// Human-readable session, window or pane label, independent of backend ids.
+    pub fn label(&self, level: Level) -> String {
+        match level {
+            Level::Session => self.session.clone(),
+            Level::Window => format!("{}:{}", self.session, self.window_index),
+            Level::Pane => format!("{}:{}.{}", self.session, self.window_index, self.pane_index),
+        }
+    }
+}
+
 /// Stable ids of the invoking client's current items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
@@ -119,6 +159,38 @@ pub struct Current {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookups_return_owners_and_reject_missing_ids() {
+        let mut tree = crate::tmux::sample_tree(&["work", "notes"]);
+        tree.sessions[1].windows.insert(
+            0,
+            Window {
+                id: "@empty".into(),
+                ..Default::default()
+            },
+        );
+        tree.sessions[1].windows[1].panes.insert(
+            0,
+            Pane {
+                id: "%other".into(),
+                ..Default::default()
+            },
+        );
+        let session = &tree.sessions[1];
+        let window = &session.windows[1];
+        let pane = &window.panes[1];
+        assert_eq!(tree.find_session("$1"), Some(session));
+        assert_eq!(tree.find_window("@1"), Some((session, window)));
+        assert_eq!(tree.find_pane("%1"), Some((session, window, pane)));
+        assert!(tree.find_session("notes").is_none());
+        assert!(tree.find_window("@missing").is_none());
+        assert!(tree.find_pane("%missing").is_none());
+        let empty = Tree::default();
+        assert!(empty.find_session("$1").is_none());
+        assert!(empty.find_window("@1").is_none());
+        assert!(empty.find_pane("%1").is_none());
+    }
 
     #[test]
     fn copy_and_view_modes_only() {

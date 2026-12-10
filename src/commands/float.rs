@@ -60,26 +60,13 @@ struct Source {
 }
 
 fn resolve(target: Option<&str>, tmux: &dyn FloatMux, inside: bool) -> Result<Source> {
-    let pane = match target {
-        Some(target) => tmux.resolve_pane(target)?,
-        None => {
-            ensure!(inside, "float requires a target outside tmux");
-            tmux.current()?
-                .context("could not determine current pane")?
-                .pane_id
-        }
-    };
+    ensure!(
+        target.is_some() || inside,
+        "float requires a target outside tmux"
+    );
+    let pane = tmux.resolve_or_current(target, inside)?;
     let tree = tmux.tree()?;
-    let (session, window) = tree
-        .sessions
-        .iter()
-        .find_map(|s| {
-            s.windows
-                .iter()
-                .find(|w| w.panes.iter().any(|p| p.id == pane))
-                .map(|w| (s, w))
-        })
-        .context("target window not found")?;
+    let (session, window, _) = tree.find_pane(&pane).context("target window not found")?;
     ensure!(
         session.name != "pmux" || tmux.option("-w", &window.id, "@pmux_source")?.is_empty(),
         "float commands cannot target a stash window"
@@ -234,12 +221,7 @@ fn attempt(errors: &mut Vec<String>, pane: &str, f: impl FnOnce() -> Result<()>)
 }
 
 fn window_exists(tmux: &dyn FloatMux, window: &str) -> Result<bool> {
-    Ok(tmux
-        .tree()?
-        .sessions
-        .iter()
-        .flat_map(|s| &s.windows)
-        .any(|w| w.id == window))
+    Ok(tmux.tree()?.find_window(window).is_some())
 }
 
 /// Refresh after cleanup: dummies must not influence toggle or geometry capture.

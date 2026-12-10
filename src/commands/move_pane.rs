@@ -6,24 +6,15 @@ use crate::{
     mux::Mux,
     picker::{self, Exit, PickerOptions},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 /// Resolve the source and construct options without touching the terminal.
 pub fn options(target: Option<&str>, tmux: &dyn Mux, inside_tmux: bool) -> Result<PickerOptions> {
-    let pane_id = match target {
-        Some(target) => tmux
-            .resolve_pane(target)
-            .with_context(|| format!("pane not found: {target}"))?,
-        None => {
-            ensure!(
-                inside_tmux,
-                "move-pane requires a target outside tmux or Rex"
-            );
-            tmux.current()?
-                .context("could not determine current pane")?
-                .pane_id
-        }
-    };
+    ensure!(
+        target.is_some() || inside_tmux,
+        "move-pane requires a target outside tmux or Rex"
+    );
+    let pane_id = tmux.resolve_or_current(target, inside_tmux)?;
     Ok(PickerOptions {
         header: "[Move]".into(),
         initial_pane: Some(pane_id.clone()),
@@ -49,6 +40,29 @@ mod tests {
         mux::Current,
         tmux::{FakeTmux, sample_tree},
     };
+
+    #[test]
+    fn rex_unknown_target_message_appears_once() {
+        let runner = crate::rex::FixtureRunner::default();
+        runner.reply(
+            &[
+                "--autostart=false",
+                "block",
+                "inspect",
+                "--json",
+                "--",
+                "missing",
+            ],
+            Err(crate::rex::RunnerError::Exit(
+                "Error: block target missing not found".into(),
+            )),
+        );
+        let rex = crate::rex::RexCli::with_runner(None, None, runner);
+        let error = options(Some("missing"), &rex, false).unwrap_err();
+        let message = format!("{error:#}");
+        assert_eq!(message, "pane not found: missing");
+        assert_eq!(message.matches("pane not found").count(), 1);
+    }
 
     #[test]
     fn resolves_explicit_or_current_pane_before_opening_picker() {

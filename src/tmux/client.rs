@@ -78,6 +78,16 @@ impl TmuxCli {
         String::from_utf8(output.stdout).context("tmux returned invalid UTF-8")
     }
 
+    /// Execute a command whose output is unused.
+    fn run_unit(&self, args: &[&str]) -> Result<()> {
+        self.run(args).map(|_| ())
+    }
+
+    /// Execute a command returning one id/value, removing surrounding whitespace.
+    fn run_line(&self, args: &[&str]) -> Result<String> {
+        Ok(self.run(args)?.trim().to_owned())
+    }
+
     /// Query current ids with an injected environment value for deterministic tests.
     pub fn current_with_env(&self, tmux: Option<&str>) -> Result<Option<Current>> {
         if tmux.is_none() {
@@ -151,11 +161,11 @@ impl FloatMux for TmuxCli {
             args.extend(["-Y", y]);
         }
         args.extend(["-P", "-F", "#{pane_id}"]);
-        Ok(self.run(&args)?.trim().into())
+        self.run_line(&args)
     }
 
     fn swap_and_kill(&self, pane: &str, dummy: &str) -> Result<()> {
-        self.run(&[
+        self.run_unit(&[
             "swap-pane",
             "-d",
             "-Z",
@@ -168,7 +178,6 @@ impl FloatMux for TmuxCli {
             "-t",
             dummy,
         ])
-        .map(|_| ())
     }
 
     fn set_option(&self, scope: &str, target: &str, name: &str, value: &str) -> Result<()> {
@@ -177,7 +186,7 @@ impl FloatMux for TmuxCli {
             args.push(scope);
         }
         args.extend(["-t", target, name, value]);
-        self.run(&args).map(|_| ())
+        self.run_unit(&args)
     }
 
     fn option(&self, scope: &str, target: &str, name: &str) -> Result<String> {
@@ -186,11 +195,12 @@ impl FloatMux for TmuxCli {
             args.push(scope);
         }
         args.extend(["-qv", "-t", target, name]);
+        // User option values may intentionally start with whitespace.
         Ok(self.run(&args)?.trim_end().into())
     }
 
     fn resize_window(&self, window: &str, width: i32, height: i32) -> Result<()> {
-        self.run(&[
+        self.run_unit(&[
             "resize-window",
             "-t",
             window,
@@ -199,20 +209,18 @@ impl FloatMux for TmuxCli {
             "-y",
             &height.to_string(),
         ])
-        .map(|_| ())
     }
 
     fn toggle_zoom(&self, pane: &str) -> Result<()> {
-        self.run(&["resize-pane", "-Z", "-t", pane]).map(|_| ())
+        self.run_unit(&["resize-pane", "-Z", "-t", pane])
     }
 
     fn select_pane(&self, pane: &str) -> Result<()> {
-        self.run(&["select-pane", "-t", pane]).map(|_| ())
+        self.run_unit(&["select-pane", "-t", pane])
     }
 
     fn display_message(&self, target: &str, message: &str) -> Result<()> {
-        self.run(&["display-message", "-t", target, message])
-            .map(|_| ())
+        self.run_unit(&["display-message", "-t", target, message])
     }
 
     fn stash_window(
@@ -268,12 +276,8 @@ impl FloatMux for TmuxCli {
 }
 
 impl Mux for TmuxCli {
-    fn target_string(&self, _tree: &Tree, target: &Target, level: Level) -> String {
-        format::format_target(target, level)
-    }
-
-    fn display_target(&self, tree: &Tree, target: &Target, level: Level) -> String {
-        self.target_string(tree, target, level)
+    fn target_string(&self, target: &Target, level: Level) -> String {
+        target.label(level)
     }
 
     fn kind(&self) -> crate::mux::BackendKind {
@@ -341,7 +345,7 @@ impl Mux for TmuxCli {
             }
         };
         self.kill_window(placeholder)?;
-        self.run(&["move-window", "-r", "-t", session])?;
+        self.run_unit(&["move-window", "-r", "-t", session])?;
         Ok((session.into(), window))
     }
 
@@ -359,8 +363,7 @@ impl Mux for TmuxCli {
         self.run(&args)?;
         // Ask for the window afterwards: tmux before 3.8 prints nothing for
         // `break-pane -P` when the pane was alone in its window.
-        let window = self.run(&["display-message", "-p", "-t", pane_id, "#{window_id}"])?;
-        Ok(window.trim().into())
+        self.run_line(&["display-message", "-p", "-t", pane_id, "#{window_id}"])
     }
 
     fn float_pane_in_window(
@@ -397,7 +400,7 @@ impl Mux for TmuxCli {
         if let Some(name) = name {
             args.extend(["-s", name]);
         }
-        Ok(self.run(&args)?.trim().into())
+        self.run_line(&args)
     }
 
     fn new_window(&self, session_id: &str, name: Option<&str>) -> Result<String> {
@@ -415,33 +418,31 @@ impl Mux for TmuxCli {
         if let Some(name) = name {
             args.extend(["-n", name]);
         }
-        Ok(self.run(&args)?.trim().into())
+        self.run_line(&args)
     }
 
     fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
-        self.run(&["rename-session", "-t", session_id, name])
-            .map(|_| ())
+        self.run_unit(&["rename-session", "-t", session_id, name])
     }
 
     fn rename_window(&self, window_id: &str, name: &str) -> Result<()> {
-        self.run(&["rename-window", "-t", window_id, name])
-            .map(|_| ())
+        self.run_unit(&["rename-window", "-t", window_id, name])
     }
 
     fn kill_session(&self, session_id: &str) -> Result<()> {
-        self.run(&["kill-session", "-t", session_id]).map(|_| ())
+        self.run_unit(&["kill-session", "-t", session_id])
     }
 
     fn kill_window(&self, window_id: &str) -> Result<()> {
-        self.run(&["kill-window", "-t", window_id]).map(|_| ())
+        self.run_unit(&["kill-window", "-t", window_id])
     }
 
     fn kill_pane(&self, pane_id: &str) -> Result<()> {
-        self.run(&["kill-pane", "-t", pane_id]).map(|_| ())
+        self.run_unit(&["kill-pane", "-t", pane_id])
     }
 
     fn switch_client(&self, target: &str) -> Result<()> {
-        self.run(&["switch-client", "-t", target]).map(|_| ())
+        self.run_unit(&["switch-client", "-t", target])
     }
 }
 
@@ -473,8 +474,8 @@ mod tests {
                 (Level::Window, "work:1"),
                 (Level::Pane, "work:1.0"),
             ] {
-                assert_eq!(mux.target_string(&tree, &target, level), expected);
-                assert_eq!(mux.display_target(&tree, &target, level), expected);
+                assert_eq!(mux.target_string(&target, level), expected);
+                assert_eq!(mux.display_target(&target, level), expected);
             }
         }
     }

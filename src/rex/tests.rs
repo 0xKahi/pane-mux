@@ -273,7 +273,7 @@ fn handles_lua_empty_lists_missing_focus_and_process_label_fallback() {
 #[test]
 fn backend_target_strings_and_move_pane_options() {
     let (rex, r) = setup(SNAPSHOT, Some(HERE));
-    let tree = rex.tree().unwrap();
+    rex.tree().unwrap();
     let target = Target {
         session_id: WORK.into(),
         window_id: Some(WINDOW.into()),
@@ -287,8 +287,8 @@ fn backend_target_strings_and_move_pane_options() {
         (Level::Window, WINDOW, "work:4"),
         (Level::Pane, HERE, "work:4.2"),
     ] {
-        assert_eq!(rex.target_string(&tree, &target, level), id);
-        assert_eq!(rex.display_target(&tree, &target, level), display);
+        assert_eq!(rex.target_string(&target, level), id);
+        assert_eq!(rex.display_target(&target, level), display);
     }
     for arg in [HERE, "6e22b7"] {
         reply(

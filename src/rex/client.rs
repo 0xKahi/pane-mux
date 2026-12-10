@@ -13,6 +13,34 @@ use crate::{
     mux::{Current, Level, Mux, Session, Target, Tree},
 };
 
+#[derive(Deserialize)]
+struct Whoami {
+    api_revision: u32,
+    endpoint: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Capture {
+    rows: u32,
+    content: String,
+    partial: bool,
+}
+
+#[derive(Deserialize)]
+struct Inspect {
+    block: Block,
+}
+
+#[derive(Deserialize)]
+struct Block {
+    block_id: String,
+}
+
+#[derive(Deserialize)]
+struct Created {
+    session_id: String,
+}
+
 const MIN_API_REVISION: u32 = 18;
 const CAPTURE_BUDGET: u32 = 131_072;
 
@@ -81,18 +109,22 @@ impl RexCli {
         }
     }
 
-    pub fn check_api_revision(&self) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Whoami {
-            api_revision: u32,
-            endpoint: Option<String>,
-        }
+    /// Execute a JSON-returning command, retaining the operation's parse context.
+    fn json<T: DeserializeOwned>(
+        &self,
+        args: &[&str],
+        env_remove: &[&str],
+        context: &str,
+    ) -> Result<T> {
+        let output = self.run(args, env_remove)?;
+        serde_json::from_str(&output).with_context(|| format!("invalid Rex {context}"))
+    }
 
-        let output = self.run(&["whoami", "--json"], &[])?;
+    pub fn check_api_revision(&self) -> Result<()> {
         let Whoami {
             api_revision,
             endpoint,
-        } = serde_json::from_str(&output).context("invalid Rex whoami response")?;
+        } = self.json::<Whoami>(&["whoami", "--json"], &[], "whoami response")?;
         if api_revision < MIN_API_REVISION {
             bail!(
                 "Rex too old: pane-mux needs API revision {MIN_API_REVISION} or newer (found {api_revision})"
@@ -124,8 +156,7 @@ impl RexCli {
             argv.extend(["-s", session]);
         }
         argv.extend([method, &arg]);
-        let output = self.run(&argv, UNSCOPED)?;
-        serde_json::from_str(&output).with_context(|| format!("invalid Rex {method} response"))
+        self.json(&argv, UNSCOPED, &format!("{method} response"))
     }
 
     fn mutate(&self, session: &str, method: &str, args: Value) -> Result<()> {
@@ -142,13 +173,14 @@ impl RexCli {
     }
 
     fn window_session(&self, window: &str) -> Result<String> {
-        self.lookup(|tree| {
-            tree.sessions
-                .iter()
-                .find(|s| s.windows.iter().any(|w| w.id == window))
-                .map(|s| s.id.clone())
-        })?
-        .with_context(|| format!("window not found: {window}"))
+        self.lookup(|tree| tree.find_window(window).map(|(s, _)| s.id.clone()))?
+            .with_context(|| format!("window not found: {window}"))
+    }
+
+    /// Locate a block using the cached snapshot, refreshing once on a miss.
+    fn locate_pane(&self, pane: &str) -> Result<Current> {
+        self.lookup(|tree| pane_location(tree, pane))?
+            .with_context(|| format!("pane not found: {pane}"))
     }
 
     fn create_window(&self, session: &str, name: Option<&str>) -> Result<NewWindow> {
@@ -182,9 +214,11 @@ impl RexCli {
     }
 
     fn session_view(&self, session: &str) -> Result<Session> {
-        let output = self.run(&["session", "inspect", session, "--json"], UNSCOPED)?;
-        let view: SessionView =
-            serde_json::from_str(&output).context("invalid Rex session inspect response")?;
+        let view: SessionView = self.json(
+            &["session", "inspect", session, "--json"],
+            UNSCOPED,
+            "session inspect response",
+        )?;
         // Move cleanup must see every block when testing whether a window is empty.
         Ok(view.into_session(None).0)
     }
@@ -234,9 +268,8 @@ impl RexCli {
             return Ok(id.clone());
         }
 
-        let output = self.run(&["client", "ls", "--json"], UNSCOPED)?;
         let clients: Clients =
-            serde_json::from_str(&output).context("invalid Rex client ls response")?;
+            self.json(&["client", "ls", "--json"], UNSCOPED, "client ls response")?;
         let mut apps: Vec<_> = clients
             .clients
             .into_iter()
@@ -280,28 +313,19 @@ impl RexCli {
     pub(super) fn switch(&self, target: &str) -> Result<Option<String>> {
         let (session, window, pane) = self
             .lookup(|tree| {
-                for session in &tree.sessions {
-                    if session.id == target {
-                        return Some(((session.id.clone(), session.name.clone()), None, None));
-                    }
-                    for window in &session.windows {
-                        if window.id == target {
-                            return Some((
-                                (session.id.clone(), session.name.clone()),
-                                Some(window.id.clone()),
-                                None,
-                            ));
-                        }
-                        if window.panes.iter().any(|p| p.id == target) {
-                            return Some((
-                                (session.id.clone(), session.name.clone()),
-                                Some(window.id.clone()),
-                                Some(target.to_owned()),
-                            ));
-                        }
-                    }
+                if let Some(s) = tree.find_session(target) {
+                    return Some(((s.id.clone(), s.name.clone()), None, None));
                 }
-                None
+                if let Some((s, w)) = tree.find_window(target) {
+                    return Some(((s.id.clone(), s.name.clone()), Some(w.id.clone()), None));
+                }
+                tree.find_pane(target).map(|(s, w, p)| {
+                    (
+                        (s.id.clone(), s.name.clone()),
+                        Some(w.id.clone()),
+                        Some(p.id.clone()),
+                    )
+                })
             })?
             .with_context(|| format!("Rex target not found: {target}"))?;
         let (id, label) = session;
@@ -403,24 +427,13 @@ pub(super) fn bounds(config: &FloatingPaneConfig) -> [f64; 4] {
 const CROSS_SESSION: &str = "rex does not allow moving panes to different session";
 
 impl Mux for RexCli {
-    fn target_string(&self, _tree: &Tree, target: &Target, level: Level) -> String {
+    fn target_string(&self, target: &Target, level: Level) -> String {
         match level {
             Level::Session => &target.session_id,
             Level::Window => target.window_id.as_deref().unwrap_or_default(),
             Level::Pane => target.pane_id.as_deref().unwrap_or_default(),
         }
         .to_owned()
-    }
-
-    fn display_target(&self, _tree: &Tree, target: &Target, level: Level) -> String {
-        match level {
-            Level::Session => target.session.clone(),
-            Level::Window => format!("{}:{}", target.session, target.window_index),
-            Level::Pane => format!(
-                "{}:{}.{}",
-                target.session, target.window_index, target.pane_index
-            ),
-        }
     }
 
     fn kind(&self) -> crate::mux::BackendKind {
@@ -436,8 +449,8 @@ impl Mux for RexCli {
     }
 
     fn tree(&self) -> Result<Tree> {
-        let output = self.run(&["do", "-e", SCRIPT, "--json"], UNSCOPED)?;
-        let snapshot: Snapshot = serde_json::from_str(&output).context("invalid Rex snapshot")?;
+        let snapshot: Snapshot =
+            self.json(&["do", "-e", SCRIPT, "--json"], UNSCOPED, "snapshot")?;
         let (mut tree, self_block) = snapshot.into_tree(self.block.as_deref());
         let endpoint = self.endpoint.borrow();
         history::rank(
@@ -455,25 +468,18 @@ impl Mux for RexCli {
     }
 
     fn capture(&self, pane_id: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Capture {
-            rows: u32,
-            content: String,
-            partial: bool,
-        }
-
-        let location = self
-            .lookup(|tree| pane_location(tree, pane_id))?
-            .with_context(|| format!("pane not found: {pane_id}"))?;
+        let location = self.locate_pane(pane_id)?;
         let args = json!({
             "session_id": location.session_id,
             "block_id": pane_id,
             "budget": CAPTURE_BUDGET,
         })
         .to_string();
-        let output = self.run(&["do", "-e", CAPTURE, "--json", "--args", &args], UNSCOPED)?;
-        let capture: Capture =
-            serde_json::from_str(&output).context("invalid Rex capture response")?;
+        let capture: Capture = self.json(
+            &["do", "-e", CAPTURE, "--json", "--args", &args],
+            UNSCOPED,
+            "capture response",
+        )?;
         Ok(visible_rows(
             &capture.content,
             capture.rows as usize,
@@ -500,16 +506,12 @@ impl Mux for RexCli {
     }
 
     fn resolve_pane(&self, target: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Inspect {
-            block: Block,
-        }
-        #[derive(Deserialize)]
-        struct Block {
-            block_id: String,
-        }
-        let output = self
-            .run(&["block", "inspect", "--json", "--", target], UNSCOPED)
+        let inspected: Inspect = self
+            .json(
+                &["block", "inspect", "--json", "--", target],
+                UNSCOPED,
+                "block inspect response",
+            )
             .map_err(|err| {
                 let message = err.to_string();
                 if message.starts_with("Error: block target ") && message.contains(" not found") {
@@ -518,8 +520,6 @@ impl Mux for RexCli {
                     err
                 }
             })?;
-        let inspected: Inspect =
-            serde_json::from_str(&output).context("invalid Rex block inspect response")?;
         Ok(inspected.block.block_id)
     }
 
@@ -538,9 +538,7 @@ impl Mux for RexCli {
         session: &str,
         name: Option<&str>,
     ) -> Result<String> {
-        let source = self
-            .lookup(|tree| pane_location(tree, pane))?
-            .with_context(|| format!("pane not found: {pane}"))?;
+        let source = self.locate_pane(pane)?;
         ensure!(source.session_id == session, CROSS_SESSION);
         let before = self.session_view(session)?;
         let new = self.create_window(session, name)?;
@@ -571,9 +569,7 @@ impl Mux for RexCli {
         window_id: &str,
         floating: &FloatingPaneConfig,
     ) -> Result<()> {
-        let source = self
-            .lookup(|tree| pane_location(tree, pane))?
-            .with_context(|| format!("pane not found: {pane}"))?;
+        let source = self.locate_pane(pane)?;
         let session = self.window_session(window_id)?;
         ensure!(source.session_id == session, CROSS_SESSION);
         if source.window_id == window_id {
@@ -603,10 +599,6 @@ impl Mux for RexCli {
     }
 
     fn new_session(&self, name: Option<&str>) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Created {
-            session_id: String,
-        }
         let mut args = json!({"initial_windows":[shell_window(None)]});
         if let Some(name) = name {
             args["label"] = json!(name);
@@ -640,9 +632,7 @@ impl Mux for RexCli {
     }
 
     fn kill_pane(&self, pane_id: &str) -> Result<()> {
-        let location = self
-            .lookup(|tree| pane_location(tree, pane_id))?
-            .with_context(|| format!("pane not found: {pane_id}"))?;
+        let location = self.locate_pane(pane_id)?;
         self.close_block(&location.session_id, pane_id)
     }
 

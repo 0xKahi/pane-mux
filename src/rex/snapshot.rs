@@ -155,16 +155,9 @@ impl SessionView {
 }
 
 pub(super) fn pane_location(tree: &Tree, pane: &str) -> Option<Current> {
-    for s in &tree.sessions {
-        for w in &s.windows {
-            if w.panes.iter().any(|p| p.id == pane) {
-                return Some(Current {
-                    session_id: s.id.clone(),
-                    window_id: w.id.clone(),
-                    pane_id: pane.into(),
-                });
-            }
-        }
-    }
-    None
+    tree.find_pane(pane).map(|(session, window, pane)| Current {
+        session_id: session.id.clone(),
+        window_id: window.id.clone(),
+        pane_id: pane.id.clone(),
+    })
 }

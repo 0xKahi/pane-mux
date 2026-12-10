@@ -24,12 +24,7 @@ use crate::{
 /// Outcome consumed by the command after restoring the terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Exit {
-    Pick {
-        target: Target,
-        level: Level,
-        // Keep the selection snapshot so formatting needs no backend re-query.
-        tree: Tree,
-    },
+    Pick { target: Target, level: Level },
     Cancel,
     Moved,
 }
@@ -110,13 +105,10 @@ impl State {
     fn initial_session(&self) -> Option<String> {
         let sessions = &self.tree.sessions;
         if let Some(pane_id) = &self.options.initial_pane {
-            return sessions
-                .iter()
-                .find(|s| {
-                    s.windows
-                        .iter()
-                        .any(|w| w.panes.iter().any(|p| &p.id == pane_id))
-                })
+            return self
+                .tree
+                .find_pane(pane_id)
+                .map(|(s, _, _)| s)
                 .or_else(|| sessions.first())
                 .map(|s| s.id.clone());
         }
@@ -451,7 +443,6 @@ impl State {
                 return self.hovered().map(|target| Exit::Pick {
                     target,
                     level: self.options.level.unwrap_or(self.focus),
-                    tree: self.tree.clone(),
                 });
             }
             Action::Escape => {
@@ -670,22 +661,16 @@ impl State {
     /// The cut target is derived from stable ids every frame, not cached indexes.
     pub fn cut_target(&self) -> Option<Target> {
         let id = self.cut.as_deref()?;
-        self.tree.sessions.iter().find_map(|session| {
-            session.windows.iter().find_map(|window| {
-                window
-                    .panes
-                    .iter()
-                    .find(|pane| pane.id == id)
-                    .map(|pane| Target {
-                        session_id: session.id.clone(),
-                        window_id: Some(window.id.clone()),
-                        pane_id: Some(pane.id.clone()),
-                        session: session.name.clone(),
-                        window_index: window.index,
-                        pane_index: pane.index,
-                    })
+        self.tree
+            .find_pane(id)
+            .map(|(session, window, pane)| Target {
+                session_id: session.id.clone(),
+                window_id: Some(window.id.clone()),
+                pane_id: Some(pane.id.clone()),
+                session: session.name.clone(),
+                window_index: window.index,
+                pane_index: pane.index,
             })
-        })
     }
 
     fn cut_pane(&mut self) {
@@ -780,18 +765,17 @@ impl State {
         }
         self.refresh(tmux)?;
         // Select ancestors as well: refresh may have clamped a deleted source.
-        let location = self.tree.sessions.iter().find_map(|s| {
-            if level == Level::Session && s.id == id {
-                return Some((s.id.clone(), None));
-            }
-            s.windows
-                .iter()
-                .find(|w| {
-                    (level == Level::Window && w.id == id)
-                        || (level == Level::Pane && w.panes.iter().any(|p| p.id == id))
-                })
-                .map(|w| (s.id.clone(), Some(w.id.clone())))
-        });
+        let location = match level {
+            Level::Session => self.tree.find_session(&id).map(|s| (s.id.clone(), None)),
+            Level::Window => self
+                .tree
+                .find_window(&id)
+                .map(|(s, w)| (s.id.clone(), Some(w.id.clone()))),
+            Level::Pane => self
+                .tree
+                .find_pane(&id)
+                .map(|(s, w, _)| (s.id.clone(), Some(w.id.clone()))),
+        };
         if let Some((session, window)) = location {
             self.select(Level::Session, Some(session));
             if let Some(window) = window {
@@ -818,7 +802,7 @@ impl State {
             body: format!(
                 "Delete {}?",
                 self.hovered()
-                    .map(|t| tmux.display_target(&self.tree, &t, self.focus))
+                    .map(|t| tmux.display_target(&t, self.focus))
                     .unwrap_or_else(|| id.clone())
             ),
             level: self.focus,

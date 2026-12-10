@@ -1,18 +1,23 @@
 //! Tmux target formatting and tab-separated snapshot parsing.
 
+use std::str::FromStr;
+
 use anyhow::{Context, Result, ensure};
 
-use crate::mux::{Level, Pane, Session, Target, Tree, Window};
+use crate::mux::{Pane, Session, Tree, Window};
 
-pub(super) fn format_target(target: &Target, level: Level) -> String {
-    match level {
-        Level::Session => target.session.clone(),
-        Level::Window => format!("{}:{}", target.session, target.window_index),
-        Level::Pane => format!(
-            "{}:{}.{}",
-            target.session, target.window_index, target.pane_index
-        ),
-    }
+/// Parse a number with an operation-specific diagnostic.
+fn parse_num<T: FromStr>(value: &str, context: &'static str) -> Result<T>
+where
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    value.parse().context(context)
+}
+
+/// Validate a stable tmux id without changing the caller's diagnostic.
+fn ensure_id(value: &str, prefix: char, context: &str) -> Result<()> {
+    ensure!(value.starts_with(prefix), "{context}");
+    Ok(())
 }
 
 /// One row per pane; tabs preserve spaces in names and commands.
@@ -59,13 +64,12 @@ fn parse_row(line: &str) -> Result<(&str, &str, Window, Pane, u64, bool)> {
         "expected 16 tab-separated fields, got {}",
         fields.len()
     );
-    ensure!(
-        fields[0].starts_with('$') && fields[2].starts_with('@') && fields[6].starts_with('%'),
-        "invalid tmux ids"
-    );
+    for (index, prefix) in [(0, '$'), (2, '@'), (6, '%')] {
+        ensure_id(fields[index], prefix, "invalid tmux ids")?;
+    }
     let window = Window {
         id: fields[2].into(),
-        index: fields[3].parse().context("invalid window index")?,
+        index: parse_num(fields[3], "invalid window index")?,
         name: fields[4].into(),
         active: parse_active(fields[5])?,
         zoomed: parse_active(fields[11])?,
@@ -74,7 +78,7 @@ fn parse_row(line: &str) -> Result<(&str, &str, Window, Pane, u64, bool)> {
     };
     let pane = Pane {
         id: fields[6].into(),
-        index: fields[7].parse().context("invalid pane index")?,
+        index: parse_num(fields[7], "invalid pane index")?,
         active: parse_active(fields[8])?,
         command: fields[9].into(),
         mode: fields[13].into(),
@@ -88,9 +92,7 @@ fn parse_row(line: &str) -> Result<(&str, &str, Window, Pane, u64, bool)> {
     let last_attached = if fields[10].is_empty() {
         0
     } else {
-        fields[10]
-            .parse()
-            .context("invalid session last attached")?
+        parse_num(fields[10], "invalid session last attached")?
     };
     Ok((
         fields[0],
@@ -114,6 +116,11 @@ pub const FLOAT_OPTIONS: &[&str] = &[
     "@pmux_active",
 ];
 
+const FLOAT_OPTIONS_START: usize = 11;
+const FLOAT_FLAGS: usize = FLOAT_OPTIONS_START + FLOAT_OPTIONS.len();
+const FLOAT_TITLE: usize = FLOAT_FLAGS + 1;
+const FLOAT_COLUMNS: usize = FLOAT_TITLE + 1;
+
 /// Build the detailed query; each option is read from the pane, not its window.
 pub fn float_format() -> String {
     let mut format = "#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{pane_id}\t#{pane_floating_flag}\t#{pane_active}\t#{pane_z}\t#{pane_width}\t#{pane_height}\t#{pane_left}\t#{pane_top}".to_owned();
@@ -130,26 +137,23 @@ pub fn parse_float_window(output: &str) -> Result<super::model::FloatWindow> {
     use super::model::{FloatPane, FloatWindow};
     let mut window = FloatWindow::default();
     for line in output.lines() {
-        let f: Vec<_> = line.splitn(13 + FLOAT_OPTIONS.len(), '\t').collect();
-        ensure!(
-            f.len() == 13 + FLOAT_OPTIONS.len(),
-            "invalid float pane row"
-        );
+        let f: Vec<_> = line.splitn(FLOAT_COLUMNS, '\t').collect();
+        ensure!(f.len() == FLOAT_COLUMNS, "invalid float pane row");
         let number = |i: usize| -> Result<i32> {
             if f[i].is_empty() {
                 Ok(0)
             } else {
-                f[i].parse().context("invalid float geometry")
+                parse_num(f[i], "invalid float geometry")
             }
         };
         window.width = number(0)?;
         window.height = number(1)?;
         window.zoomed = parse_active(f[2])?;
-        ensure!(f[3].starts_with('%'), "invalid pane id");
+        ensure_id(f[3], '%', "invalid pane id")?;
         window.panes.push(FloatPane {
             id: f[3].into(),
-            flags: f[11 + FLOAT_OPTIONS.len()].into(),
-            title: f[12 + FLOAT_OPTIONS.len()].into(),
+            flags: f[FLOAT_FLAGS].into(),
+            title: f[FLOAT_TITLE].into(),
             floating: !f[4].is_empty() && parse_active(f[4])?,
             active: parse_active(f[5])?,
             z: number(6)?,
@@ -159,7 +163,7 @@ pub fn parse_float_window(output: &str) -> Result<super::model::FloatWindow> {
             top: number(10)?,
             options: FLOAT_OPTIONS
                 .iter()
-                .zip(&f[11..11 + FLOAT_OPTIONS.len()])
+                .zip(&f[FLOAT_OPTIONS_START..FLOAT_FLAGS])
                 .filter(|(_, v)| !v.is_empty())
                 .map(|(k, v)| ((*k).into(), (*v).into()))
                 .collect(),
@@ -185,17 +189,16 @@ pub fn parse_layout_floats(layout: &str) -> Result<Vec<super::model::FloatPane>>
             continue;
         }
         let number = |key: &str| -> Result<i32> {
-            fields
-                .get(key)
-                .context("missing layout geometry")?
-                .parse()
-                .context("invalid layout geometry")
+            parse_num(
+                fields.get(key).context("missing layout geometry")?,
+                "invalid layout geometry",
+            )
         };
         let id = fields
             .get("I")
             .context("missing layout pane id")?
             .trim_matches('"');
-        ensure!(id.starts_with('%'), "invalid layout pane id");
+        ensure_id(id, '%', "invalid layout pane id")?;
         floats.push(FloatPane {
             id: id.into(),
             floating: true,
