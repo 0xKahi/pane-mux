@@ -7,8 +7,7 @@ use super::merge;
 
 /// Application settings from config.toml.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct Config {
     pub picker: PickerConfig,
     #[serde(rename = "switch-session")]
@@ -19,8 +18,7 @@ pub struct Config {
 
 /// Floating pane dimensions as percentages of the target window.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct FloatingPaneConfig {
     #[cfg_attr(test, schemars(range(min = 1, max = 100)))]
     pub width: u8,
@@ -71,16 +69,14 @@ impl std::fmt::Display for FloatingPosition {
 
 /// Session recency ranking settings for switch-session.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct SwitchSessionConfig {
     pub exclude_from_recency: Vec<String>,
 }
 
 /// Preview sizing and placement.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct PickerConfig {
     #[cfg_attr(test, schemars(range(min = 1, max = 99)))]
     pub preview_ratio: u16,
@@ -99,9 +95,12 @@ pub enum PreviewPosition {
 impl Config {
     /// Deep-merge TOML and validate the resulting settings.
     pub fn from_toml(preset: &str, user: Option<&str>) -> anyhow::Result<Self> {
-        let config: Self = merge::from_toml(preset, user)?
-            .try_into()
-            .context("invalid config settings")?;
+        Self::from_table(merge::from_toml(preset, user)?)
+    }
+
+    /// Deserialize and validate an already merged settings table.
+    pub(super) fn from_table(table: toml::Table) -> anyhow::Result<Self> {
+        let config: Self = table.try_into().context("invalid config settings")?;
         config.validate()?;
         Ok(config)
     }

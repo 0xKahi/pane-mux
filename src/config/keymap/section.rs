@@ -14,9 +14,8 @@ pub struct Keymap {
     pub help: Vec<Chord>,
 }
 
-#[derive(Default, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[derive(Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 #[serde(default)]
 pub(crate) struct KeymapFile {
     picker: Layer,
@@ -25,9 +24,8 @@ pub(crate) struct KeymapFile {
     help: Layer,
 }
 
-#[derive(Default, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[cfg_attr(test, schemars(deny_unknown_fields))]
+#[derive(Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 #[serde(default)]
 struct Layer {
     keymap: Option<Vec<Chord>>,
@@ -39,6 +37,11 @@ impl Keymap {
     /// Parse preset and optional user TOML, then apply per-layer precedence.
     pub fn from_toml(preset: &str, user: Option<&str>) -> Result<Self> {
         let preset: KeymapFile = toml::from_str(preset).context("invalid preset keymap.toml")?;
+        Self::from_preset(preset, user)
+    }
+
+    /// Apply optional user bindings to an already parsed preset.
+    pub(crate) fn from_preset(preset: KeymapFile, user: Option<&str>) -> Result<Self> {
         let user: KeymapFile = match user {
             Some(text) => toml::from_str(text).context("invalid user keymap.toml")?,
             None => KeymapFile::default(),
