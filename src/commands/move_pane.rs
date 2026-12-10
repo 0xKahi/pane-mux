@@ -25,8 +25,18 @@ pub fn options(target: Option<&str>, tmux: &dyn Mux, inside_tmux: bool) -> Resul
 }
 
 fn options_with_tree(target: Option<&str>, tmux: &dyn Mux) -> Result<PickerOptions> {
+    // Rex's current() fills its cache by fetching a tree if needed. Prefetch
+    // first for implicit targets, so resolution and picker startup share it.
+    let tree = if target.is_none() && tmux.in_client() {
+        Some(tmux.tree()?)
+    } else {
+        None
+    };
     let mut options = options(target, tmux, tmux.in_client())?;
-    options.prefetched_tree = Some(tmux.tree()?);
+    options.prefetched_tree = Some(match tree {
+        Some(tree) => tree,
+        None => tmux.tree()?,
+    });
     Ok(options)
 }
 
@@ -70,6 +80,38 @@ mod tests {
         let message = format!("{error:#}");
         assert_eq!(message, "pane not found: missing");
         assert_eq!(message.matches("pane not found").count(), 1);
+    }
+
+    #[test]
+    fn implicit_rex_move_fetches_one_tree_including_picker_startup() {
+        let runner = crate::rex::FixtureRunner::default();
+        let script = include_str!("../rex/snapshot.lua");
+        let args = [
+            "--autostart=false",
+            "--timeout",
+            "5s",
+            "do",
+            "-e",
+            script,
+            "--json",
+        ];
+        for _ in 0..2 {
+            runner.reply(
+                &args,
+                Ok(include_str!("../rex/fixtures/snapshot_self_tiled.json").into()),
+            );
+        }
+        let rex =
+            crate::rex::RexCli::with_runner(None, Some("block:picker".into()), runner.clone());
+        let options = options_with_tree(None, &rex).unwrap();
+        assert_eq!(options.cut.as_deref(), Some("block:picker"));
+        let state = crate::picker::State::load(options, &rex, rex.suppressed_pane()).unwrap();
+        assert_eq!(state.current.unwrap().pane_id, "block:picker");
+        assert_eq!(
+            runner.calls().len(),
+            1,
+            "current resolution and picker startup must reuse the prefetch"
+        );
     }
 
     #[test]

@@ -424,6 +424,7 @@ impl State {
                         Ok(content) => content,
                         Err(error) => {
                             self.preview.set_content(format!("Error: {error:#}"));
+                            self.preview.scroll = 0;
                             return Err(error);
                         }
                     };
