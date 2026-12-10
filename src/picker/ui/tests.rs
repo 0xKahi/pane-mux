@@ -6,7 +6,7 @@ use crate::{
         PickerOptions,
         action::{Action, Case},
         finder::Finder,
-        test_fixtures::rex_shaped,
+        test_fixtures::{preset_keymap, rex_shaped},
     },
     tmux::{FakeTmux, sample_tree},
 };
@@ -24,35 +24,28 @@ fn fixture() -> (State, FakeTmux, Theme, PickerConfig, Keymap) {
             index: 1,
             name: "editor".into(),
             active: true,
-            zoomed: false,
-            stash_source: None,
             panes: vec![
                 Pane {
                     id: "%12".into(),
                     index: 0,
                     active: true,
                     command: "nvim".into(),
-                    mode: String::new(),
-                    floating: false,
+                    ..Pane::default()
                 },
                 Pane {
                     id: "%13".into(),
                     index: 2,
-                    active: false,
                     command: "zsh".into(),
-                    mode: String::new(),
-                    floating: false,
+                    ..Pane::default()
                 },
             ],
+            ..Window::default()
         },
         Window {
             id: "@6".into(),
             index: 2,
             name: "server logs".into(),
-            active: false,
-            zoomed: false,
-            stash_source: None,
-            panes: Vec::new(),
+            ..Window::default()
         },
     ];
     let fake = FakeTmux::new(tree)
@@ -67,7 +60,6 @@ fn fixture() -> (State, FakeTmux, Theme, PickerConfig, Keymap) {
         );
     let state = State::load(
         PickerOptions {
-            level: None,
             header: "[Pick session]".into(),
             ..PickerOptions::default()
         },
@@ -77,7 +69,7 @@ fn fixture() -> (State, FakeTmux, Theme, PickerConfig, Keymap) {
     .unwrap();
     let theme = Theme::from_toml(&preset::theme(), None).unwrap();
     let config = Config::from_toml(&preset::config(), None).unwrap().picker;
-    let keymap = Keymap::from_toml(&preset::keymap(), None).unwrap();
+    let keymap = preset_keymap();
     (state, fake, theme, config, keymap)
 }
 
@@ -247,22 +239,6 @@ fn hidden_row_indicators_leave_no_gap_and_modes_are_filtered() {
 }
 
 #[test]
-fn row_indicators_are_safe_on_tiny_terminals() {
-    let (mut state, fake, theme, config, _) = fixture();
-    add_row_indicators(&mut state);
-    state.focus = Level::Window;
-    state.finder = Some(Finder::new("editor".into(), Case::Sensitive).unwrap());
-    for width in 0..40 {
-        for height in 0..5 {
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| render(frame, &state, &fake, &theme, &config))
-                .unwrap();
-        }
-    }
-}
-
-#[test]
 fn cut_marker_independent_of_hover_and_current() {
     for (name, pane, cut_id, current) in [
         ("cut_unhovered", "%12", "%13", false),
@@ -322,7 +298,7 @@ fn cut_badge_right_aligned_and_custom_marker_style() {
 }
 
 #[test]
-fn cut_badge_uses_live_target_and_tiny_terminals_are_safe() {
+fn cut_badge_uses_live_target() {
     let (mut state, fake, theme, config, _) = fixture();
     state.cut = Some("%13".into());
     state.tree.sessions[0].name = "renamed".into();
@@ -330,12 +306,6 @@ fn cut_badge_uses_live_target_and_tiny_terminals_are_safe() {
     state.tree.sessions[0].windows[0].panes[1].index = 9;
     let terminal = draw(&mut state, &fake, &theme, &config);
     assert!(terminal.backend().to_string().contains("cut renamed:8.9"));
-    for width in 0..15 {
-        let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
-        terminal
-            .draw(|frame| render(frame, &state, &fake, &theme, &config))
-            .unwrap();
-    }
 }
 
 #[test]
@@ -639,12 +609,22 @@ fn preview_scroll_uses_line_offset() {
 #[test]
 fn tiny_terminals_do_not_panic() {
     let (mut state, fake, theme, config, keymap) = fixture();
-    press(&mut state, &fake, &keymap, "a");
-    for (width, height) in [(1, 1), (2, 2), (8, 4)] {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| render(frame, &state, &fake, &theme, &config))
-            .unwrap();
+    add_row_indicators(&mut state);
+    state.focus = Level::Window;
+    state.finder = Some(Finder::new("editor".into(), Case::Sensitive).unwrap());
+    state.cut = Some("%13".into());
+    for input_popup in [false, true] {
+        if input_popup {
+            press(&mut state, &fake, &keymap, "a");
+        }
+        for width in 0..40 {
+            for height in 0..5 {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| render(frame, &state, &fake, &theme, &config))
+                    .unwrap();
+            }
+        }
     }
     assert_eq!(
         heights(Rect::new(0, 0, 1, 1), &config),

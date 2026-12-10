@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::{Config, keymap::Keymap, preset},
-    picker::test_fixtures::rex_shaped,
+    picker::test_fixtures::{preset_keymap, rex_shaped},
     tmux::{FakeTmux, sample_tree},
 };
 
@@ -23,7 +23,7 @@ fn fixture() -> (State, FakeTmux) {
 }
 
 fn press(state: &mut State, fake: &FakeTmux, key: &str) -> Option<Exit> {
-    let keymap = Keymap::from_toml(&preset::keymap(), None).unwrap();
+    let keymap = preset_keymap();
     state.handle_key(key.parse().unwrap(), &keymap, fake)
 }
 
