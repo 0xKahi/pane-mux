@@ -1,0 +1,1 @@
+Error: stream response "control-3" failed: to_session_id must identify a different session; use session.move_window to reorder windows within a session (status=400 code=bad_request)

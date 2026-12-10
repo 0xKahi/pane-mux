@@ -47,7 +47,7 @@ fn submit(state: &mut State, fake: &FakeTmux, text: &str) -> Option<Exit> {
 }
 
 #[test]
-fn rex_refuses_cross_session_pastes_and_keeps_cut() {
+fn older_revision_rex_refuses_cross_session_pastes_and_keeps_cut() {
     for (session, focus, cut_locked) in [
         ("session:home", Level::Session, false),
         ("session:sidecar", Level::Window, false),
@@ -82,6 +82,76 @@ fn rex_refuses_cross_session_pastes_and_keeps_cut() {
                 || call == "current"
                 || call.starts_with("capture-pane "))
         );
+    }
+}
+
+#[test]
+fn capable_rex_completes_cross_session_pastes_and_clears_cut() {
+    for level in [Level::Session, Level::Window, Level::Pane] {
+        let fake = rex_shaped().with_cross_session_moves(true);
+        let mut state = State::load(PickerOptions::default(), &fake, None).unwrap();
+        state.cut = Some("block:pi".into());
+        state.select(Level::Session, Some("session:sidecar".into()));
+        state.focus = level;
+        assert_eq!(press(&mut state, &fake, "p"), None);
+        if level != Level::Pane {
+            assert!(matches!(state.popup, Some(Popup::Input { .. })));
+            assert_eq!(state.cut.as_deref(), Some("block:pi"));
+            if level == Level::Session {
+                assert_eq!(submit(&mut state, &fake, "ops"), None);
+                assert!(matches!(state.popup, Some(Popup::Input { .. })));
+            }
+            assert_eq!(submit(&mut state, &fake, "mon"), None);
+        }
+        assert_eq!(state.cut, None);
+        assert_eq!(state.message, None);
+        assert_eq!(state.popup, None);
+        let window = state.hovered_window().unwrap();
+        let moved = window
+            .panes
+            .iter()
+            .find(|pane| pane.id == "block:pi")
+            .unwrap();
+        assert_eq!(moved.floating, level == Level::Pane);
+        if level == Level::Pane {
+            assert!(
+                fake.calls()
+                    .iter()
+                    .any(|call| call.starts_with("float-pane-in-window block:pi "))
+            );
+        } else {
+            assert_eq!(window.name, "mon");
+        }
+    }
+}
+
+#[test]
+fn capable_rex_cross_session_failure_keeps_picker_and_cut() {
+    for level in [Level::Session, Level::Window, Level::Pane] {
+        let fake = rex_shaped().with_cross_session_moves(true);
+        let mut state = State::load(PickerOptions::default(), &fake, None).unwrap();
+        state.cut = Some("block:pi".into());
+        state.select(Level::Session, Some("session:sidecar".into()));
+        state.focus = level;
+        if level == Level::Pane {
+            fake.fail_next("cross-session move denied");
+            assert_eq!(press(&mut state, &fake, "p"), None);
+        } else {
+            press(&mut state, &fake, "p");
+            if level == Level::Session {
+                submit(&mut state, &fake, "ops");
+            }
+            fake.fail_next("cross-session move denied");
+            assert_eq!(submit(&mut state, &fake, "mon"), None);
+        }
+        assert!(
+            state
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("cross-session move denied")
+        );
+        assert_eq!(state.cut.as_deref(), Some("block:pi"));
     }
 }
 
