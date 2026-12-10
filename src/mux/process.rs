@@ -14,6 +14,9 @@ use wait_timeout::ChildExt;
 /// Default time budget for multiplexer commands.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
+// Allow reader scheduling after child exit without waiting forever on inherited pipes.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
 /// Captured output from a successfully exited command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -30,7 +33,7 @@ pub enum ProcessError {
     Spawn(io::Error),
     /// An unsuccessful exit; `code` is absent when terminated by a signal.
     Exit { stderr: String, code: Option<i32> },
-    /// The command or its output collection exceeded the supplied time budget.
+    /// The direct child was still running when its supplied time budget expired.
     Timeout(Duration),
 }
 
@@ -57,9 +60,11 @@ impl std::error::Error for ProcessError {
 ///
 /// Stdin is closed. Both output pipes are drained concurrently, so large output
 /// cannot block the child. On timeout the direct child is killed and reaped.
-/// Output collection shares the time budget: inherited pipes held by descendants
-/// cannot delay this call indefinitely. Descendants are not killed; their pipe
-/// readers finish in the background when those pipes close.
+/// After child exit, output readers share a separate one-second grace period.
+/// This avoids racing readers at the command deadline while bounding the wait
+/// for inherited pipes held by descendants. Exhausted grace is reported as
+/// `Spawn` with an I/O `TimedOut` error, not a command `Timeout`. Descendants are
+/// not killed; their readers finish in the background when those pipes close.
 ///
 /// Successful output and non-zero-exit stderr are decoded lossily. Backend
 /// adapters should map these structured errors to their own command context.
@@ -95,8 +100,9 @@ pub fn run(
             });
         }
     };
-    let stdout = collect(stdout, start, timeout)?;
-    let stderr = collect(stderr, start, timeout)?;
+    let output_deadline = Instant::now() + OUTPUT_GRACE;
+    let stdout = collect(stdout, output_deadline)?;
+    let stderr = collect(stderr, output_deadline)?;
     if !status.success() {
         return Err(ProcessError::Exit {
             stderr,
@@ -118,12 +124,16 @@ fn drain(mut pipe: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> 
 
 fn collect(
     receiver: Receiver<io::Result<Vec<u8>>>,
-    start: Instant,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<String, ProcessError> {
-    let bytes = match receiver.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+    let bytes = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) => result.map_err(ProcessError::Spawn)?,
-        Err(RecvTimeoutError::Timeout) => return Err(ProcessError::Timeout(timeout)),
+        Err(RecvTimeoutError::Timeout) => {
+            return Err(ProcessError::Spawn(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "output pipes did not close within the post-exit grace period",
+            )));
+        }
         Err(RecvTimeoutError::Disconnected) => {
             return Err(ProcessError::Spawn(io::Error::other("pipe reader stopped")));
         }
@@ -134,6 +144,30 @@ fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exited_child_allows_delayed_pipe_reader() {
+        let (sender, receiver) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let _ = sender.send(Ok(b"finished".to_vec()));
+        });
+        // The child has exited at its deadline, but its reader is not scheduled yet.
+        let result = collect(receiver, Instant::now() + OUTPUT_GRACE);
+        reader.join().unwrap();
+        assert_eq!(result.unwrap(), "finished");
+    }
+
+    #[test]
+    fn inherited_pipe_cannot_block_collection_indefinitely() {
+        let (_sender, receiver) = mpsc::channel();
+        let start = Instant::now();
+        let result = collect(receiver, start + Duration::from_millis(30));
+        assert!(
+            matches!(result, Err(ProcessError::Spawn(error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn success_captures_both_streams_and_removes_environment_keys() {
@@ -192,6 +226,10 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(matches!(result, Err(ProcessError::Timeout(value)) if value == timeout));
         assert!(elapsed < Duration::from_secs(2), "timeout took {elapsed:?}");
+        assert!(
+            pid.parse::<u32>().is_ok_and(|pid| pid > 0),
+            "invalid child PID: {pid:?}"
+        );
         // A zombie still responds to kill -0: failure proves the child was reaped.
         assert!(
             !Command::new("kill")
