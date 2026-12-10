@@ -308,7 +308,9 @@ impl Mux for TmuxCli {
     }
 
     fn resolve_pane(&self, target: &str) -> Result<String> {
-        let id = self.run(&["display-message", "-p", "-t", target, "#{pane_id}"])?;
+        let id = self
+            .run(&["display-message", "-p", "-t", target, "#{pane_id}"])
+            .with_context(|| format!("pane not found: {target}"))?;
         let id = id.trim();
         ensure!(id.starts_with('%'), "pane not found: {target}");
         Ok(id.into())

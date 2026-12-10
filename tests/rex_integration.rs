@@ -230,9 +230,9 @@ fn live_rex_tree_targets_moves_and_cross_session_refusal() {
         (Level::Window, source.id.as_str(), format!("{label}:1")),
         (Level::Pane, block, format!("{label}:1.2")),
     ] {
-        let output = rex.target_string(&tree, &target, level);
+        let output = rex.target_string(&target, level);
         assert_eq!(output, id);
-        assert_eq!(rex.display_target(&tree, &target, level), display);
+        assert_eq!(rex.display_target(&target, level), display);
     }
 
     let moved_window = rex
