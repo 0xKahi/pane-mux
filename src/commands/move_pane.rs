@@ -53,6 +53,8 @@ mod tests {
         runner.reply(
             &[
                 "--autostart=false",
+                "--timeout",
+                "5s",
                 "block",
                 "inspect",
                 "--json",
