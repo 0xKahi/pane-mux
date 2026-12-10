@@ -129,7 +129,7 @@ fn strip_csi(text: &str) -> String {
 
 #[test]
 #[ignore = "needs a running Rex server in REX_SERVER"]
-fn live_rex_lua_fixtures_cover_capture_and_bootstrap_fallbacks() {
+fn live_rex_lua_fixtures_cover_capture_paths() {
     let server = std::env::var("REX_SERVER").expect("set REX_SERVER");
     let rex = RexCli::with_runner(Some(server), None, ProcessRunner);
     let capture_script = format!(
@@ -153,6 +153,22 @@ fn live_rex_lua_fixtures_cover_capture_and_bootstrap_fallbacks() {
     );
     assert_eq!(captures[1]["calls"].as_array().unwrap().len(), 5);
 
+    for index in [2, 3] {
+        assert_eq!(
+            captures[index]["capture"],
+            serde_json::json!({
+                "rows":2,"content":"history\nscreen 1\nscreen 2\n","partial":false
+            })
+        );
+        assert_eq!(captures[index]["calls"].as_array().unwrap().len(), 3);
+    }
+}
+
+#[test]
+#[ignore = "needs a running Rex server in REX_SERVER"]
+fn live_rex_lua_fixtures_cover_bootstrap_fallbacks() {
+    let server = std::env::var("REX_SERVER").expect("set REX_SERVER");
+    let rex = RexCli::with_runner(Some(server), None, ProcessRunner);
     let snapshot_script = format!(
         "local function run_snapshot(rex)\n{}\nend\n{}",
         include_str!("../src/rex/snapshot.lua"),
@@ -174,6 +190,12 @@ fn live_rex_lua_fixtures_cover_capture_and_bootstrap_fallbacks() {
     );
     assert_eq!(snapshots[0]["calls"].as_array().unwrap().len(), 4);
     assert_eq!(snapshots[1]["calls"].as_array().unwrap().len(), 7);
+    for index in [2, 3] {
+        assert_eq!(snapshots[index]["snapshot"], snapshots[0]["snapshot"]);
+        assert_eq!(snapshots[index]["calls"].as_array().unwrap().len(), 7);
+    }
+    assert_eq!(snapshots[4]["snapshot"], serde_json::json!({"sessions":{}}));
+    assert_eq!(snapshots[4]["calls"], serde_json::json!(["session.list"]));
 }
 
 #[test]

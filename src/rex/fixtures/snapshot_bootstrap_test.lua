@@ -2,13 +2,15 @@
 -- {session = {session_id, label}, view = {...}}, ordered as requested.
 -- Unknown/destroying sessions are omitted. The mock also covers older APIs.
 local results = {}
-for _, fallback in ipairs({false, true}) do
+for _, mode in ipairs({"bootstrap", "error", "nil", "scalar", "empty"}) do
+    local fallback = mode ~= "bootstrap"
     local calls = {}
     local listed = {
         {session_id = "second", label = "Second"},
         {session_id = "vanished", label = "Gone"},
         {session_id = "first", label = "First"},
     }
+    if mode == "empty" then listed = {} end
     local function view(id)
         return {session_id = id, label = id, active_window_id = "w-" .. id, windows = {
             {window_id = "w-" .. id, layers = {{kind = "tiled", blocks = {
@@ -27,7 +29,9 @@ for _, fallback in ipairs({false, true}) do
             for i, session in ipairs(listed) do
                 assert(params.attach_session_ids[i] == session.session_id)
             end
-            if fallback then error("unknown method") end
+            if mode == "error" then error("unknown method") end
+            if mode == "nil" then return nil end
+            if mode == "scalar" then return true end
             return {attached_sessions = {
                 {session = listed[1], view = view("second")},
                 {session = listed[3], view = view("first")},
@@ -45,6 +49,11 @@ for _, fallback in ipairs({false, true}) do
         end
         error("unexpected snapshot method " .. method)
     end
-    results[#results + 1] = {snapshot = run_snapshot(mock), calls = calls}
+    local snapshot = run_snapshot(mock)
+    if mode == "empty" then
+        assert(#calls == 1 and calls[1] == "session.list", "empty list must skip bootstrap")
+        assert(#snapshot.sessions == 0)
+    end
+    results[#results + 1] = {snapshot = snapshot, calls = calls}
 end
 return results

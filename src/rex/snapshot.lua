@@ -11,11 +11,14 @@ local ids = {}
 for _, session in ipairs(listed) do
     ids[#ids + 1] = session.session_id
 end
+if #ids == 0 then
+    return {sessions = {}}
+end
 local ok, bootstrap = pcall(rex.call, "session.bootstrap", {
     event_scope = "session", attach_session_ids = ids,
 })
 local attached = {}
-if ok then
+if ok and type(bootstrap) == "table" then
     -- API: [{session = {session_id, label}, view = {...}}], in requested order.
     attached = bootstrap.attached_sessions or {}
 else

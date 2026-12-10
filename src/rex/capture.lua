@@ -1,6 +1,7 @@
 -- Visible-screen capture for `rex do -e <code> --json --args <json>`; unset
 -- REX_SESSION, REX_BLOCK and REX_CLIENT in the child.
--- Arguments: {session_id, block_id, budget}. `budget` caps the content size,
+-- Arguments: {session_id, block_id, budget, visible}. `visible` means the server
+-- supports active-area capture (API revision >= 37). `budget` caps content size,
 -- so the reply size does not grow with the block's scrollback.
 -- Returns {rows, content, partial}. Without `unwrap`, each content line is one
 -- screen row, so the caller keeps the last `rows` lines. When `partial` is
@@ -31,11 +32,15 @@ local first = terminal("format", {
     format = "vt", trim = true, max_bytes = budget,
     area = {from = {tag = "active", x = 0, y = 0}},
 })
-if first.id == nil then
-    -- Already the visible screen: no size call or row trimming is needed.
+if first.id == nil and args.visible then
+    -- Known visible-screen support: skip size and row trimming.
     return {rows = 0, content = first.content or "", partial = false}
 end
 local rows = terminal("size", {}).rows
+if first.id == nil then
+    -- Older/unknown servers may ignore area and return all history inline.
+    return {rows = rows, content = first.content or "", partial = false}
+end
 
 -- `total` and `offset` count raw bytes, but `max_bytes` counts JSON-encoded
 -- bytes (ESC becomes `\u001b`), so one read can stop short of the end. Keep

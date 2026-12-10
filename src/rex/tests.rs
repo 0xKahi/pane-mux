@@ -70,7 +70,9 @@ fn api(
 }
 
 fn capture_reply(r: &FixtureRunner, session: &str, block: &str, output: &str) {
-    let args = json!({"session_id": session, "block_id": block, "budget": 131_072}).to_string();
+    let args =
+        json!({"session_id": session, "block_id": block, "budget": 131_072, "visible": false})
+            .to_string();
     reply(
         r,
         &["do", "-e", CAPTURE, "--json", "--args", &args],
@@ -391,11 +393,48 @@ fn capture_uses_one_unscoped_call_and_keeps_colored_screen_rows() {
     );
     assert_eq!(
         serde_json::from_str::<Value>(&capture.args[8]).unwrap(),
-        json!({"session_id": WORK, "block_id": HERE, "budget": 131_072})
+        json!({"session_id": WORK, "block_id": HERE, "budget": 131_072, "visible": false})
     );
 
     assert_eq!(rex.preview_interval(), Duration::from_secs(1));
     assert!(!rex.cross_session_moves());
+}
+
+#[test]
+fn capture_inline_reply_uses_negotiated_visible_screen_support() {
+    for revision in [None, Some(18), Some(36), Some(37), Some(38)] {
+        let (rex, runner) = setup(SNAPSHOT, None);
+        if let Some(revision) = revision {
+            reply(
+                &runner,
+                &["whoami", "--json"],
+                Ok(&json!({"api_revision": revision}).to_string()),
+            );
+            rex.check_api_revision().unwrap();
+        }
+        // Negotiated capabilities must survive replacement of the tree cache.
+        rex.tree().unwrap();
+        reply(&runner, &["do", "-e", SCRIPT, "--json"], Ok(SNAPSHOT));
+        rex.tree().unwrap();
+        let visible = revision.is_some_and(|revision| revision >= 37);
+        let args = json!({"session_id": WORK, "block_id": HERE, "budget": 131_072,
+            "visible": visible})
+        .to_string();
+        let content = "top\nmiddle\nbottom\n";
+        let output = json!({"rows": if visible {0} else {2}, "content": content,
+            "partial": false})
+        .to_string();
+        reply(
+            &runner,
+            &["do", "-e", CAPTURE, "--json", "--args", &args],
+            Ok(&output),
+        );
+        assert_eq!(
+            rex.capture(HERE).unwrap(),
+            if visible { content } else { "middle\nbottom\n" },
+            "revision {revision:?}"
+        );
+    }
 }
 
 #[test]

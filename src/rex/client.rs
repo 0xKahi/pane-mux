@@ -46,6 +46,7 @@ const CAPTURE_BUDGET: u32 = 131_072;
 
 #[derive(Default)]
 struct SnapshotCache {
+    api_revision: Option<u32>,
     tree: Option<Tree>,
     non_terminal_blocks: std::collections::HashSet<String>,
 }
@@ -141,6 +142,7 @@ impl RexCli {
                 "Rex too old: pane-mux needs API revision {MIN_API_REVISION} or newer (found {api_revision})"
             );
         }
+        self.snapshot_cache.borrow_mut().api_revision = Some(api_revision);
         self.endpoint.replace(endpoint);
         Ok(())
     }
@@ -473,7 +475,9 @@ impl Mux for RexCli {
             self.history_path.as_deref(),
             self.server.as_deref().or(endpoint.as_deref()),
         );
+        let api_revision = self.snapshot_cache.borrow().api_revision;
         self.snapshot_cache.replace(Box::new(SnapshotCache {
+            api_revision,
             tree: Some(tree.clone()),
             non_terminal_blocks,
         }));
@@ -499,6 +503,7 @@ impl Mux for RexCli {
             "session_id": location.session_id,
             "block_id": pane_id,
             "budget": CAPTURE_BUDGET,
+            "visible": self.snapshot_cache.borrow().api_revision.is_some_and(|revision| revision >= 37),
         })
         .to_string();
         let capture: Capture = self.json(
