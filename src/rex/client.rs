@@ -703,7 +703,10 @@ mod tests {
         let runner = FixtureRunner::default();
         let server = "unix:///tmp/pane-mux-fixture.sock";
         let args = ["--autostart=false", "-S", server, "whoami", "--json"];
-        runner.reply(&args, Ok(include_str!("fixtures/core_whoami.json").into()));
+        runner.reply(
+            &args,
+            Ok(r#"{"api_revision":18,"endpoint":"unix:///tmp/rex-test/server.sock"}"#.into()),
+        );
         runner.reply(&args, Ok(r#"{"api_revision": 19}"#.into()));
         let client = RexCli::with_runner(Some(server.into()), None, runner.clone());
         client.check_api_revision().unwrap();
@@ -723,10 +726,7 @@ mod tests {
     #[test]
     fn check_api_revision_rejects_old_server() {
         let runner = FixtureRunner::default();
-        runner.reply(
-            WHOAMI,
-            Ok(include_str!("fixtures/core_whoami_old.json").into()),
-        );
+        runner.reply(WHOAMI, Ok(r#"{"api_revision":17}"#.into()));
         let client = RexCli::with_runner(None, None, runner);
         assert_eq!(
             client.check_api_revision().unwrap_err().to_string(),

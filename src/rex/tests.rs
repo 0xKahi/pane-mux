@@ -83,7 +83,7 @@ fn snapshot(sessions: &[Value]) -> String {
 }
 
 #[test]
-fn mock_tree_preserves_rex_order_and_lists_other_minimized_floats() {
+fn mock_tree_preserves_rex_order_and_lists_other_floats() {
     let (rex, runner) = setup(SNAPSHOT, None);
     let tree = rex.tree().unwrap();
     assert_eq!(
