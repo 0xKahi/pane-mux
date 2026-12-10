@@ -1,4 +1,4 @@
-//! Tmux target formatting and tab-separated snapshot parsing.
+//! Tmux snapshots separated by unit separators, plus detailed float parsing.
 
 use std::str::FromStr;
 
@@ -20,8 +20,8 @@ fn ensure_id(value: &str, prefix: char, context: &str) -> Result<()> {
     Ok(())
 }
 
-/// One row per pane; tabs preserve spaces in names and commands.
-pub const PANE_FORMAT: &str = "#{session_id}\t#{session_name}\t#{window_id}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_id}\t#{pane_index}\t#{pane_active}\t#{pane_current_command}\t#{session_last_attached}\t#{window_zoomed_flag}\t#{pane_floating_flag}\t#{pane_mode}\t#{@pmux_stash}\t#{@pmux_source}";
+/// One row per pane; unit separators preserve spaces and tabs in names/commands.
+pub const PANE_FORMAT: &str = "#{session_id}\x1f#{session_name}\x1f#{window_id}\x1f#{window_index}\x1f#{window_name}\x1f#{window_active}\x1f#{pane_id}\x1f#{pane_index}\x1f#{pane_active}\x1f#{pane_current_command}\x1f#{session_last_attached}\x1f#{window_zoomed_flag}\x1f#{pane_floating_flag}\x1f#{pane_mode}\x1f#{@pmux_stash}\x1f#{@pmux_source}";
 
 /// Parse a snapshot, preserving the first-seen session/window/pane order.
 pub fn parse_tree(output: &str) -> Result<Tree> {
@@ -58,10 +58,10 @@ pub fn parse_tree(output: &str) -> Result<Tree> {
 }
 
 fn parse_row(line: &str) -> Result<(&str, &str, Window, Pane, u64, bool)> {
-    let fields: Vec<&str> = line.split('\t').collect();
+    let fields: Vec<&str> = line.split('\x1f').collect();
     ensure!(
         fields.len() == 16,
-        "expected 16 tab-separated fields, got {}",
+        "expected 16 unit-separated fields, got {}",
         fields.len()
     );
     for (index, prefix) in [(0, '$'), (2, '@'), (6, '%')] {
@@ -172,44 +172,57 @@ pub fn parse_float_window(output: &str) -> Result<super::model::FloatWindow> {
     Ok(window)
 }
 
-/// Float leaves from window_layout, using inner (pane-format) coordinates.
-/// Scan every leaf, independent of the surrounding split/container nesting.
-pub fn parse_layout_floats(layout: &str) -> Result<Vec<super::model::FloatPane>> {
-    use super::model::FloatPane;
-    let mut floats = Vec::new();
-    for tail in layout.split("{\"t\":\"p\"").skip(1) {
-        let (leaf, _) = tail.split_once('}').context("unterminated layout leaf")?;
-        ensure!(!leaf.contains('{'), "invalid layout leaf");
-        let fields: std::collections::HashMap<_, _> = leaf
-            .split(',')
-            .filter_map(|field| field.split_once(':'))
-            .map(|(key, value)| (key.trim().trim_matches('"'), value.trim()))
-            .collect();
-        if !fields.contains_key("z") {
-            continue;
+#[derive(serde::Deserialize)]
+struct Layout {
+    #[serde(rename = "L")]
+    root: LayoutNode,
+}
+
+#[derive(serde::Deserialize)]
+struct LayoutNode {
+    t: String,
+    #[serde(default)]
+    c: Vec<LayoutNode>,
+    #[serde(rename = "I")]
+    id: Option<String>,
+    w: Option<i32>,
+    h: Option<i32>,
+    x: Option<i32>,
+    y: Option<i32>,
+    z: Option<i32>,
+}
+
+impl LayoutNode {
+    fn collect(self, floats: &mut Vec<super::model::FloatPane>) -> Result<()> {
+        if self.t == "p"
+            && let Some(z) = self.z
+        {
+            let id = self.id.context("missing layout pane id")?;
+            ensure_id(&id, '%', "invalid layout pane id")?;
+            floats.push(super::model::FloatPane {
+                id,
+                floating: true,
+                width: self.w.context("missing layout geometry")?,
+                height: self.h.context("missing layout geometry")?,
+                left: self.x.context("missing layout geometry")?,
+                top: self.y.context("missing layout geometry")?,
+                z,
+                ..Default::default()
+            });
         }
-        let number = |key: &str| -> Result<i32> {
-            parse_num(
-                fields.get(key).context("missing layout geometry")?,
-                "invalid layout geometry",
-            )
-        };
-        let id = fields
-            .get("I")
-            .context("missing layout pane id")?
-            .trim_matches('"');
-        ensure_id(id, '%', "invalid layout pane id")?;
-        floats.push(FloatPane {
-            id: id.into(),
-            floating: true,
-            width: number("w")?,
-            height: number("h")?,
-            left: number("x")?,
-            top: number("y")?,
-            z: number("z")?,
-            ..Default::default()
-        });
+        for child in self.c {
+            child.collect(floats)?;
+        }
+        Ok(())
     }
+}
+
+/// Parse tmux 3.8's JSON window_layout, retaining only leaves with a z-index.
+/// Coordinates are inner (pane-format) cells, including for zoom-hidden floats.
+pub fn parse_layout_floats(layout: &str) -> Result<Vec<super::model::FloatPane>> {
+    let layout: Layout = serde_json::from_str(layout).context("invalid tmux window layout")?;
+    let mut floats = Vec::new();
+    layout.root.collect(&mut floats)?;
     Ok(floats)
 }
 
@@ -240,8 +253,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unit_separator_preserves_tabs_in_names() {
+        let tree = parse_tree("$0\x1fwork\tspace\x1f@0\x1f0\x1ftab\tname\x1f1\x1f%0\x1f0\x1f1\x1fsh\x1f0\x1f0\x1f0\x1f\x1f\x1f").unwrap();
+        assert_eq!(tree.sessions[0].name, "work\tspace");
+        assert_eq!(tree.sessions[0].windows[0].name, "tab\tname");
+    }
+
+    #[test]
     fn groups_multiple_sessions_and_preserves_order_and_spaces() {
-        let tree = parse_tree("$3\twork space\t@5\t1\tmy editor\t1\t%12\t0\t1\tnvim\t100\t1\t0\t\t\t\n$3\twork space\t@5\t1\tmy editor\t1\t%13\t1\t0\tzsh\t200\t1\t1\tcopy-mode\t1\t@3\n$8\tnotes\t@9\t0\tlogs\t1\t%20\t0\t1\ttail\t\t0\t\t\t\t\n$3\twork space\t@6\t2\tshell\t0\t%14\t0\t1\tzsh\t300\t0\t0\t\t\t\n").unwrap();
+        let tree = parse_tree("$3\x1fwork space\x1f@5\x1f1\x1fmy editor\x1f1\x1f%12\x1f0\x1f1\x1fnvim\x1f100\x1f1\x1f0\x1f\x1f\x1f\n$3\x1fwork space\x1f@5\x1f1\x1fmy editor\x1f1\x1f%13\x1f1\x1f0\x1fzsh\x1f200\x1f1\x1f1\x1fcopy-mode\x1f1\x1f@3\n$8\x1fnotes\x1f@9\x1f0\x1flogs\x1f1\x1f%20\x1f0\x1f1\x1ftail\x1f\x1f0\x1f\x1f\x1f\x1f\n$3\x1fwork space\x1f@6\x1f2\x1fshell\x1f0\x1f%14\x1f0\x1f1\x1fzsh\x1f300\x1f0\x1f0\x1f\x1f\x1f\n").unwrap();
         assert_eq!(tree.sessions.len(), 2);
         assert!(tree.sessions[0].windows[0].zoomed);
         assert!(tree.sessions[0].windows[0].panes[1].floating);
@@ -262,7 +282,7 @@ mod tests {
     #[test]
     fn parses_stash_metadata_and_raw_mode() {
         let tree =
-            parse_tree("$1\tpmux\t@2\t0\tstash\t1\t%3\t0\t1\tsh\t0\t0\t1\tview-mode\t1\t@9\n")
+            parse_tree("$1\x1fpmux\x1f@2\x1f0\x1fstash\x1f1\x1f%3\x1f0\x1f1\x1fsh\x1f0\x1f0\x1f1\x1fview-mode\x1f1\x1f@9\n")
                 .unwrap();
         let session = &tree.sessions[0];
         assert!(session.stash);
@@ -274,13 +294,15 @@ mod tests {
     fn malformed_line_reports_row() {
         let error = parse_tree("not a pane").unwrap_err();
         assert!(format!("{error:#}").contains("row 1"));
-        assert!(parse_tree("$0\tx\t@0\tbad\tx\t1\t%0\t0\t1\tsh\t0").is_err());
+        assert!(parse_tree("$0\x1fx\x1f@0\x1fbad\x1fx\x1f1\x1f%0\x1f0\x1f1\x1fsh\x1f0").is_err());
     }
 
     #[test]
     fn invalid_last_attached_reports_row() {
-        let error =
-            parse_tree("$0\tx\t@0\t0\tx\t1\t%0\t0\t1\tsh\tinvalid\t0\t0\t\t\t").unwrap_err();
+        let error = parse_tree(
+            "$0\x1fx\x1f@0\x1f0\x1fx\x1f1\x1f%0\x1f0\x1f1\x1fsh\x1finvalid\x1f0\x1f0\x1f\x1f\x1f",
+        )
+        .unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("row 1"));
         assert!(message.contains("invalid session last attached"));
@@ -288,9 +310,9 @@ mod tests {
 
     #[test]
     fn invalid_zoomed_or_floating_flags_report_row() {
-        for flags in ["bad\t0", "0\tbad"] {
+        for flags in ["bad\x1f0", "0\x1fbad"] {
             let error = parse_tree(&format!(
-                "$0\tx\t@0\t0\tx\t1\t%0\t0\t1\tsh\t0\t{flags}\t\t\t"
+                "$0\x1fx\x1f@0\x1f0\x1fx\x1f1\x1f%0\x1f0\x1f1\x1fsh\x1f0\x1f{flags}\x1f\x1f\x1f"
             ))
             .unwrap_err();
             let message = format!("{error:#}");
@@ -319,6 +341,34 @@ mod tests {
         assert_eq!(w.panes[0].flags, "FA");
         assert_eq!(w.panes[0].options["@pmux_w"], "62");
         assert!(parse_float_window("bad").is_err());
+    }
+
+    #[test]
+    fn layout_json_accepts_whitespace_and_reordered_fields() {
+        let floats = parse_layout_floats(
+            r#"{ "L": {
+            "c": [{ "z": 0, "I": "%9", "y": 5, "x": 4, "h": 3, "w": 2, "t": "p" }],
+            "t": "h"
+        }, "V": 2 }"#,
+        )
+        .unwrap();
+        assert_eq!(floats[0].id, "%9");
+        assert_eq!(
+            (
+                floats[0].left,
+                floats[0].top,
+                floats[0].width,
+                floats[0].height
+            ),
+            (4, 5, 2, 3)
+        );
+        for layout in [
+            r#"{"L":{"t":"p","I":"bad","w":2,"h":3,"x":4,"y":5,"z":0}}"#,
+            r#"{"L":{"t":"p","I":"%9","z":0}}"#,
+            r#"{"L":{"t":"p","I":"%9","w":"bad","z":0}}"#,
+        ] {
+            assert!(parse_layout_floats(layout).is_err());
+        }
     }
 
     #[test]

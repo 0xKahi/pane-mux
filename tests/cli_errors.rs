@@ -35,6 +35,28 @@ fn assert_error(output: &Output) -> String {
 }
 
 #[test]
+#[cfg(debug_assertions)]
+fn tmux_timeout_names_timeout_and_exits_two() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    dir.write("tmux", "#!/bin/sh\nexec /bin/sleep 10\n");
+    std::fs::set_permissions(dir.0.join("tmux"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let start = Instant::now();
+    let output = run(dir
+        .command()
+        .arg("picker")
+        .env("PANE_MUX_BACKEND", "tmux")
+        .env("PATH", &dir.0)
+        .env("PANE_MUX_TEST_TMUX_TIMEOUT_MS", "50"));
+    let message = assert_error(&output);
+    assert!(
+        message.contains("tmux list-panes: timed out after 0.05s"),
+        "{message}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
 fn conflicting_level_flags_are_usage_error() {
     let dir = TempDir::new();
     let output = run(dir.command().args(["picker", "--session", "--pane"]));
