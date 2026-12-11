@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::preset,
-    picker::test_fixtures::preset_keymap,
+    picker::test_fixtures::{preset_keymap, settle_preview},
     tmux::{FakeTmux, FloatMux, sample_tree},
 };
 
@@ -57,12 +57,18 @@ fn fixture() -> FakeTmux {
 }
 
 fn state(fake: &FakeTmux) -> State {
-    State::load(PickerOptions::default(), fake, None).unwrap()
+    let mut state = State::load(PickerOptions::default(), fake, None).unwrap();
+    settle_preview(&mut state, fake);
+    state
 }
 
 fn key(state: &mut State, fake: &FakeTmux, text: &str) -> Option<Exit> {
     let keymap = preset_keymap();
-    state.handle_key(text.parse().unwrap(), &keymap, fake)
+    let exit = state.handle_key(text.parse().unwrap(), &keymap, fake);
+    if exit.is_none() {
+        settle_preview(state, fake);
+    }
+    exit
 }
 
 fn type_text(state: &mut State, fake: &FakeTmux, text: &str) {
@@ -74,6 +80,164 @@ fn type_text(state: &mut State, fake: &FakeTmux, text: &str) {
 fn find(state: &mut State, fake: &FakeTmux, query: &str, previous: bool, case: Case) {
     state.apply(&Action::Find { previous, case }, fake);
     type_text(state, fake, query);
+}
+
+#[test]
+fn rapid_selection_changes_capture_only_final_pane_after_debounce() {
+    let names: Vec<String> = (0..11).map(|i| format!("session-{i}")).collect();
+    let fake = FakeTmux::new(sample_tree(
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+    ));
+    let mut state = State::load(PickerOptions::default(), &fake, None).unwrap();
+    let map = preset_keymap();
+    for _ in 0..10 {
+        state.handle_key("j".parse().unwrap(), &map, &fake);
+        assert!(!state.capture_due(
+            &fake,
+            state.preview_due.unwrap() - std::time::Duration::from_millis(1)
+        ));
+    }
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("capture-pane"))
+    );
+    let target = state.preview_target().unwrap().pane_id.unwrap();
+    assert!(state.capture_due(&fake, state.preview_due.unwrap()));
+    assert!(!state.capture_due(&fake, Instant::now() + PREVIEW_DEBOUNCE));
+    let captures: Vec<_> = fake
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("capture-pane"))
+        .collect();
+    assert_eq!(captures, [format!("capture-pane {target}")]);
+}
+
+#[test]
+fn enter_before_debounce_picks_selected_target_without_capture() {
+    let fake = fixture();
+    let mut state = State::load(PickerOptions::default(), &fake, None).unwrap();
+    let map = preset_keymap();
+    for key in ["j", "j"] {
+        state.handle_key(key.parse().unwrap(), &map, &fake);
+    }
+    let expected = state.hovered().unwrap();
+    assert_eq!(
+        state.handle_key("<Enter>".parse().unwrap(), &map, &fake),
+        Some(Exit::Pick {
+            target: expected,
+            level: Level::Session
+        })
+    );
+    assert_eq!(state.session.as_deref(), Some("$2"));
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("capture-pane"))
+    );
+}
+
+#[test]
+fn find_api_does_not_capture_per_keystroke() {
+    let fake = FakeTmux::new(sample_tree(&["logs", "api"]));
+    let mut state = State::load(PickerOptions::default(), &fake, None).unwrap();
+    let map = preset_keymap();
+    state.apply(
+        &Action::Find {
+            previous: false,
+            case: Case::Smart,
+        },
+        &fake,
+    );
+    for key in ["a", "p", "i"] {
+        state.handle_key(key.parse().unwrap(), &map, &fake);
+        assert!(!state.capture_due(
+            &fake,
+            state.preview_due.unwrap() - std::time::Duration::from_millis(1)
+        ));
+    }
+    assert_eq!(state.hovered_session().unwrap().name, "api");
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("capture-pane"))
+    );
+    settle_preview(&mut state, &fake);
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|call| call.starts_with("capture-pane"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unchanged_selection_keeps_captured_preview_without_pending_flash() {
+    let fake = fixture();
+    let mut state = state(&fake);
+    let map = preset_keymap();
+    state.preview.scroll = 5;
+    let preview = state.preview.clone();
+    let captured = state.last_capture;
+    let calls = fake.calls();
+    for key in ["k", "l", "h"] {
+        state.handle_key(key.parse().unwrap(), &map, &fake);
+        assert_eq!(state.preview_due, None);
+        assert_eq!(state.preview, preview);
+        assert_eq!(state.last_capture, captured);
+        assert!(!state.capture_due(&fake, Instant::now() + PREVIEW_DEBOUNCE));
+    }
+    assert_eq!(fake.calls(), calls);
+}
+
+#[test]
+fn missing_and_suppressed_previews_never_arm_capture_deadlines() {
+    for fake in [FakeTmux::new(Tree::default()), fixture()] {
+        let suppressed = fake
+            .tree()
+            .unwrap()
+            .sessions
+            .first()
+            .and_then(|session| session.active_window())
+            .and_then(|window| window.active_pane())
+            .map(|pane| pane.id.clone());
+        let mut state = State::load(PickerOptions::default(), &fake, suppressed).unwrap();
+        assert_eq!(state.preview_due, None);
+        state.mark_preview_pending(Instant::now());
+        assert_eq!(state.preview_due, None);
+        assert!(!state.capture_due(&fake, Instant::now() + PREVIEW_DEBOUNCE));
+        state.refresh(&fake).unwrap();
+        assert_eq!(state.preview_due, None);
+        assert!(state.preview.content.is_empty());
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("capture-pane"))
+        );
+    }
+}
+
+#[test]
+fn selecting_suppressed_pane_clears_stale_preview_and_pending_capture() {
+    let fake = fixture();
+    let mut state = state(&fake);
+    state.suppressed_pane = Some("%11".into());
+    state.focus = Level::Pane;
+    state.pane = Some("%11".into());
+    state.preview.scroll = 5;
+    state.preview_due = Some(Instant::now());
+    state.mark_preview_pending(Instant::now());
+    assert_eq!(state.preview.pane_id.as_deref(), Some("%11"));
+    assert_eq!(state.preview.scroll, 0);
+    assert!(state.preview.content.is_empty());
+    assert_eq!(state.preview_due, None);
+    assert_eq!(state.last_capture, None);
+    assert!(!state.capture_due(&fake, Instant::now() + PREVIEW_DEBOUNCE));
 }
 
 #[test]
@@ -725,6 +889,7 @@ fn rex_preview_throttles_ticks_but_captures_new_selection_immediately() {
         None,
     )
     .unwrap();
+    settle_preview(&mut state, &fake);
     assert_eq!(state.preview.pane_id.as_deref(), Some("%10"));
     let initial = state.last_capture.unwrap();
     let before_tick = fake.calls().len();
@@ -831,7 +996,8 @@ fn regular_pane_suppression_skips_capture_but_popup_captures_current() {
     assert!(state.preview.content.is_empty());
     assert!(!fake.calls().iter().any(|call| call == "capture-pane %10"));
     let fake = fake.with_suppressed_pane(None);
-    let popup = State::load(PickerOptions::default(), &fake, fake.suppressed_pane()).unwrap();
+    let mut popup = State::load(PickerOptions::default(), &fake, fake.suppressed_pane()).unwrap();
+    settle_preview(&mut popup, &fake);
     assert!(!popup.preview_suppressed());
     assert!(!popup.preview.content.is_empty());
 }
@@ -1210,6 +1376,8 @@ fn first_preview_failure_is_shown_and_navigation_recovers() {
     let fake = fixture();
     fake.fail_next_matching("capture-pane", "preview timed out");
     let mut state = State::load(PickerOptions::default(), &fake, None).unwrap();
+    assert!(state.preview.content.is_empty());
+    settle_preview(&mut state, &fake);
     assert_eq!(state.preview.content, "Error: preview timed out");
     assert_eq!(state.preview.text().to_string(), "Error: preview timed out");
     assert_eq!(state.message.as_deref(), Some("preview timed out"));

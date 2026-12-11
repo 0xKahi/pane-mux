@@ -25,6 +25,11 @@ pub trait Mux {
     fn preview_interval(&self) -> Duration {
         Duration::from_millis(300)
     }
+    /// How often the picker refreshes the tree while open, measured from the
+    /// end of the previous refresh.
+    fn refresh_interval(&self) -> Duration {
+        crate::picker::REFRESH_TICK
+    }
     /// Whether panes can be moved between sessions.
     fn cross_session_moves(&self) -> bool {
         true
