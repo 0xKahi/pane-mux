@@ -95,8 +95,12 @@ sessions. This focuses the block on the server; use `switch-session` to
 change which session the app shows.
 
 Paste into a new window or float into another window in the same session.
-Cross-session paste (including paste from the sessions column) shows
-`rex does not allow moving panes to different session` and keeps the picker
+On Rex API revision 37+ (Rex 1.0.2-preview.2+), you can also paste into a new
+session, a new window of another session, or float into another session's
+window. Programs keep running and the app's displayed session stays unchanged.
+Emptied source windows close; empty source sessions remain. Older servers
+refuse cross-session paste with
+`rex does not allow moving panes to different session` and keep the picker
 open. `pane-mux float` is tmux-only; in Rex, use **Minimize Floating Window**.
 
 ## stash and unstash floating panes

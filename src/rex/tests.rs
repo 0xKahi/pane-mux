@@ -1183,6 +1183,560 @@ fn float_move_uses_tiled_anchor_if_floating_is_focused_and_restores_block() {
     assert_eq!(r.calls().len(), 6);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveFlow {
+    Window,
+    Session,
+    Float,
+}
+
+impl MoveFlow {
+    const ALL: [Self; 3] = [Self::Window, Self::Session, Self::Float];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveStage {
+    Success,
+    Create,
+    IsolateMove,
+    Placeholder,
+    Transfer,
+    TransferNonempty,
+    TransferInspect,
+    TargetMove,
+    Float,
+}
+
+impl MoveStage {
+    const ALL: [Self; 9] = [
+        Self::Success,
+        Self::Create,
+        Self::IsolateMove,
+        Self::Placeholder,
+        Self::Transfer,
+        Self::TransferNonempty,
+        Self::TransferInspect,
+        Self::TargetMove,
+        Self::Float,
+    ];
+
+    fn transfer_failed(self) -> bool {
+        matches!(
+            self,
+            Self::Transfer | Self::TransferNonempty | Self::TransferInspect
+        )
+    }
+
+    fn applies_to(self, flow: MoveFlow) -> bool {
+        match self {
+            Self::TargetMove | Self::Float => flow == MoveFlow::Float,
+            Self::TransferNonempty | Self::TransferInspect => flow == MoveFlow::Session,
+            _ => true,
+        }
+    }
+}
+
+// Exercise the same isolation/transfer safety boundary through all three APIs.
+#[test]
+fn cross_session_move_rpc_sequences_and_failure_safety() {
+    const DST: &str = "session:00000000-0000-7000-8000-000000000061";
+    for flow in MoveFlow::ALL {
+        for stage in MoveStage::ALL {
+            if !stage.applies_to(flow) {
+                continue;
+            }
+            let src = json!({"session_id":SPIKE,"windows":[{"window_id":SOURCE,"layers":[{"kind":"tiled","blocks":[{"block_id":PANE}]}]}]});
+            let dst = if flow == MoveFlow::Session {
+                json!({"session_id":DST,"windows":[]})
+            } else {
+                json!({"session_id":DST,"active_window_id":"target","windows":[{"window_id":"target","focused_block_id":"anchor","layers":[{"kind":"tiled","blocks":[{"block_id":"anchor"}]}]}]})
+            };
+            let (rex, r) = setup(&snapshot(&[src.clone(), dst.clone()]), None);
+            reply(&r, &["whoami", "--json"], Ok("{\"api_revision\":37}"));
+            rex.check_api_revision().unwrap();
+            let mut expected = vec!["whoami", "snapshot"];
+            if flow == MoveFlow::Session {
+                api(
+                    &r,
+                    None,
+                    "session.create",
+                    json!({"label":"ops"}),
+                    Ok(include_str!("fixtures/api_create_empty.json")),
+                );
+                expected.push("session.create");
+            }
+            // Lookup fills the tree once before session inspections.
+            let inspect_view = |id: &str, view: &Value| {
+                reply(
+                    &r,
+                    &["session", "inspect", id, "--json"],
+                    Ok(&view.to_string()),
+                );
+            };
+            if flow == MoveFlow::Float {
+                inspect_view(DST, &dst);
+                inspect_view(SPIKE, &src);
+            } else {
+                inspect_view(SPIKE, &src);
+                inspect_view(DST, &dst);
+            }
+            expected.extend(["inspect", "inspect"]);
+            let mut params = json!({"focus":false,"layout":{"block":{"flavor":LAYOUT}}});
+            if flow != MoveFlow::Float {
+                params["window_label"] = json!("mon");
+            }
+            api(
+                &r,
+                Some(SPIKE),
+                "session.new_window",
+                params,
+                if stage == MoveStage::Create {
+                    Err("create denied")
+                } else {
+                    Ok(include_str!("fixtures/api_new_window.json"))
+                },
+            );
+            expected.push("session.new_window");
+            if stage != MoveStage::Create {
+                api(
+                    &r,
+                    Some(SPIKE),
+                    "session.move_block",
+                    json!({"block_id":PANE,"anchor_block_id":PLACEHOLDER}),
+                    if stage == MoveStage::IsolateMove {
+                        Err("move denied")
+                    } else {
+                        Ok("{}")
+                    },
+                );
+                expected.push("session.move_block");
+                api(
+                    &r,
+                    Some(SPIKE),
+                    "block.close",
+                    json!({"block_id":PLACEHOLDER}),
+                    if stage == MoveStage::Placeholder {
+                        Err("close denied")
+                    } else {
+                        Ok("{}")
+                    },
+                );
+                expected.push("block.close");
+                if stage == MoveStage::Placeholder {
+                    api(
+                        &r,
+                        Some(SPIKE),
+                        "block.close",
+                        json!({"block_id":PLACEHOLDER}),
+                        Err("close denied again"),
+                    );
+                    expected.push("block.close");
+                }
+                let isolated = json!({"session_id":SPIKE,"windows":[{"window_id":NEW,"layers":[{"kind":"tiled","blocks":[{"block_id":PANE}]}]}]});
+                if [MoveStage::IsolateMove, MoveStage::Placeholder].contains(&stage) {
+                    // Even an errored move may have succeeded: never close NEW.
+                    inspect_view(SPIKE, &isolated);
+                    expected.push("inspect");
+                } else {
+                    let failed_transfer = stage.transfer_failed();
+                    api(
+                        &r,
+                        Some(SPIKE),
+                        "session.transfer_window",
+                        json!({"session_id":SPIKE,"window_id":NEW,"to_session_id":DST,"focus":false}),
+                        if failed_transfer {
+                            Err("transfer denied")
+                        } else {
+                            Ok(include_str!("fixtures/api_transfer_window.json"))
+                        },
+                    );
+                    expected.push("session.transfer_window");
+                    if flow == MoveFlow::Float && !failed_transfer {
+                        api(
+                            &r,
+                            Some(DST),
+                            "session.move_block",
+                            json!({"block_id":PANE,"anchor_block_id":"anchor"}),
+                            if stage == MoveStage::TargetMove {
+                                Err("target move denied")
+                            } else {
+                                Ok("{}")
+                            },
+                        );
+                        expected.push("session.move_block");
+                        if stage != MoveStage::TargetMove {
+                            api(
+                                &r,
+                                Some(DST),
+                                "session.float_block",
+                                json!({"block_id":PANE,"bounds":[0.25,0.25,0.5,0.5]}),
+                                if stage == MoveStage::Float {
+                                    Err("float denied")
+                                } else {
+                                    Ok("{}")
+                                },
+                            );
+                            expected.push("session.float_block");
+                        }
+                    }
+                    inspect_view(
+                        SPIKE,
+                        &if failed_transfer {
+                            isolated
+                        } else {
+                            json!({"session_id":SPIKE,"windows":[{"window_id":SOURCE,"layers":[]}]})
+                        },
+                    );
+                    expected.push("inspect");
+                    if !failed_transfer {
+                        api(
+                            &r,
+                            Some(SPIKE),
+                            "session.close_window",
+                            json!({"window_id":SOURCE}),
+                            Ok("{}"),
+                        );
+                        expected.push("session.close_window");
+                        let mut after = dst.clone();
+                        after["active_window_id"] = json!(NEW);
+                        if flow == MoveFlow::Float && stage != MoveStage::TargetMove {
+                            // The block reached its target. Retain an empty tmp
+                            // window to exercise servers that do not auto-close.
+                            after["windows"][0]["layers"][0]["blocks"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!({"block_id":PANE}));
+                            after["windows"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!({"window_id":NEW,"layers":[]}));
+                        } else {
+                            after["windows"].as_array_mut().unwrap().push(json!({"window_id":NEW,"layers":[{"kind":"tiled","blocks":[{"block_id":PANE}]}]}));
+                        }
+                        if flow != MoveFlow::Session {
+                            inspect_view(DST, &after);
+                            expected.push("inspect");
+                        }
+                        if flow == MoveFlow::Float && stage != MoveStage::TargetMove {
+                            api(
+                                &r,
+                                Some(DST),
+                                "session.close_window",
+                                json!({"window_id":NEW}),
+                                Ok("{}"),
+                            );
+                            expected.push("session.close_window");
+                        }
+                        if flow != MoveFlow::Session {
+                            api(
+                                &r,
+                                Some(DST),
+                                "session.focus_window",
+                                json!({"window_id":"target"}),
+                                Ok("{}"),
+                            );
+                            expected.push("session.focus_window");
+                        }
+                    }
+                }
+            }
+            if flow == MoveFlow::Session && stage != MoveStage::Success {
+                if stage.transfer_failed() {
+                    if stage == MoveStage::TransferInspect {
+                        reply(
+                            &r,
+                            &["session", "inspect", DST, "--json"],
+                            Err("inspect denied"),
+                        );
+                    } else {
+                        let mut after = dst.clone();
+                        if stage == MoveStage::TransferNonempty {
+                            after["windows"] = json!([{"window_id":NEW,"layers":[{"kind":"tiled","blocks":[{"block_id":PANE}]}]}]);
+                        }
+                        inspect_view(DST, &after);
+                    }
+                    expected.push("inspect");
+                }
+                if ![MoveStage::TransferNonempty, MoveStage::TransferInspect].contains(&stage) {
+                    api(&r, Some(DST), "session.destroy", json!({}), Ok("{}"));
+                    expected.push("session.destroy");
+                }
+            }
+            let cfg = FloatingPaneConfig {
+                width: 50,
+                height: 50,
+                position: FloatingPosition::Centre,
+            };
+            let result = match flow {
+                MoveFlow::Window => rex
+                    .move_pane_to_new_window(PANE, DST, Some("mon"))
+                    .map(|w| assert_eq!(w, NEW)),
+                MoveFlow::Session => rex
+                    .move_pane_to_new_session(PANE, Some("ops"), Some("mon"))
+                    .map(|pair| assert_eq!(pair, (DST.into(), NEW.into()))),
+                _ => rex.float_pane_in_window(PANE, "target", &cfg),
+            };
+            assert_eq!(
+                result.is_ok(),
+                stage == MoveStage::Success,
+                "{flow:?}/{stage:?}: {result:?}"
+            );
+            if [
+                MoveStage::Placeholder,
+                MoveStage::Transfer,
+                MoveStage::TransferNonempty,
+                MoveStage::TransferInspect,
+                MoveStage::TargetMove,
+            ]
+            .contains(&stage)
+            {
+                assert!(format!("{:#}", result.as_ref().unwrap_err()).contains(NEW));
+                if flow == MoveFlow::Session
+                    && [MoveStage::TransferNonempty, MoveStage::TransferInspect].contains(&stage)
+                {
+                    assert!(format!("{:#}", result.as_ref().unwrap_err()).contains(DST));
+                }
+            }
+            let calls = r.calls();
+            let methods: Vec<_> = calls
+                .iter()
+                .map(|call| {
+                    let args = &call.args[3..];
+                    match args[0].as_str() {
+                        "api" => args[if args[2] == "-s" { 4 } else { 2 }].as_str(),
+                        "session" => "inspect",
+                        "do" => "snapshot",
+                        _ => "whoami",
+                    }
+                })
+                .collect();
+            assert_eq!(methods, expected, "{flow:?}/{stage:?}");
+            // No window close can touch the block, even after timeout-like
+            // errors; only confirmed-empty newly created sessions are destroyed.
+            for call in &calls {
+                if call.args.iter().any(|arg| arg == "session.close_window") {
+                    let params: Value = serde_json::from_str(call.args.last().unwrap()).unwrap();
+                    let window = params["window_id"].as_str().unwrap();
+                    assert!(
+                        window == SOURCE
+                            || (window == NEW
+                                && flow == MoveFlow::Float
+                                && [MoveStage::Success, MoveStage::Float].contains(&stage))
+                    );
+                    assert!(
+                        ![
+                            MoveStage::Create,
+                            MoveStage::IsolateMove,
+                            MoveStage::Placeholder,
+                            MoveStage::Transfer,
+                            MoveStage::TransferNonempty,
+                            MoveStage::TransferInspect
+                        ]
+                        .contains(&stage)
+                    );
+                }
+            }
+            if methods.contains(&"session.destroy") {
+                assert_eq!(flow, MoveFlow::Session);
+                assert!(
+                    ![
+                        MoveStage::Success,
+                        MoveStage::TransferNonempty,
+                        MoveStage::TransferInspect
+                    ]
+                    .contains(&stage)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn new_session_move_missing_pane_never_creates_session() {
+    let (rex, runner) = setup(&snapshot(&[]), None);
+    reply(&runner, &["whoami", "--json"], Ok("{\"api_revision\":37}"));
+    rex.check_api_revision().unwrap();
+    assert_eq!(
+        rex.move_pane_to_new_session("missing", Some("ops"), None)
+            .unwrap_err()
+            .to_string(),
+        "pane not found: missing"
+    );
+    assert_eq!(runner.calls().len(), 2);
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .all(|call| !call.args.iter().any(|arg| arg == "api"))
+    );
+}
+
+#[test]
+fn new_session_move_source_cleanup_failure_keeps_destination_and_names_location() {
+    const DST: &str = "session:00000000-0000-7000-8000-000000000061";
+    let before = json!({"session_id":SPIKE,"windows":[{"window_id":SOURCE,"layers":[{"kind":"tiled","blocks":[{"block_id":PANE}]}]}]});
+    let (rex, runner) = setup(&snapshot(std::slice::from_ref(&before)), None);
+    reply(&runner, &["whoami", "--json"], Ok("{\"api_revision\":37}"));
+    rex.check_api_revision().unwrap();
+    api(
+        &runner,
+        None,
+        "session.create",
+        json!({"label":"ops"}),
+        Ok(include_str!("fixtures/api_create_empty.json")),
+    );
+    inspect(&runner, &before.to_string());
+    reply(
+        &runner,
+        &["session", "inspect", DST, "--json"],
+        Ok(&json!({"session_id":DST,"windows":[]}).to_string()),
+    );
+    new_window(&runner, SPIKE, "mon");
+    api(
+        &runner,
+        Some(SPIKE),
+        "session.move_block",
+        json!({"block_id":PANE,"anchor_block_id":PLACEHOLDER}),
+        Ok("{}"),
+    );
+    api(
+        &runner,
+        Some(SPIKE),
+        "block.close",
+        json!({"block_id":PLACEHOLDER}),
+        Ok("{}"),
+    );
+    api(
+        &runner,
+        Some(SPIKE),
+        "session.transfer_window",
+        json!({"session_id":SPIKE,"window_id":NEW,"to_session_id":DST,"focus":false}),
+        Ok(include_str!("fixtures/api_transfer_window.json")),
+    );
+    reply(
+        &runner,
+        &["session", "inspect", SPIKE, "--json"],
+        Err("source cleanup inspect denied"),
+    );
+    let error = rex
+        .move_pane_to_new_session(PANE, Some("ops"), Some("mon"))
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains(DST));
+    assert!(message.contains(NEW));
+    assert!(message.contains("source cleanup inspect denied"));
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 10);
+    assert!(calls.iter().all(|call| {
+        !call
+            .args
+            .iter()
+            .any(|arg| arg == "session.destroy" || arg == "session.close_window")
+    }));
+    // No destination inspection is needed after a confirmed successful
+    // transfer into an empty session, even when source cleanup fails.
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.args.iter().any(|arg| arg == DST)
+                && call.args.iter().any(|arg| arg == "inspect"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn isolate_missing_placeholder_preserves_creation_and_cleanup_errors() {
+    let before = include_str!("fixtures/inspect_focus_before_placeholder_move.json");
+    let (rex, runner) = spike(before);
+    inspect(&runner, before);
+    api(
+        &runner,
+        Some(SPIKE),
+        "session.new_window",
+        json!({"focus":false,"window_label":"mon","layout":{"block":{"flavor":LAYOUT}}}),
+        Ok(&json!({"window_id":NEW,"block_ids":[]}).to_string()),
+    );
+    api(
+        &runner,
+        Some(SPIKE),
+        "session.close_window",
+        json!({"window_id":NEW}),
+        Err("close denied"),
+    );
+    let error = rex
+        .move_pane_to_new_window(PANE, SPIKE, Some("mon"))
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("Rex did not create a placeholder block"));
+    assert!(message.contains("close denied"));
+    assert_eq!(runner.calls().len(), 4);
+    // The only closed window was newly created and the pane was never moved.
+    assert!(!runner.calls().iter().any(|call| {
+        call.args
+            .iter()
+            .any(|arg| arg == "session.move_block" || arg == "session.destroy")
+    }));
+}
+
+#[test]
+fn cross_session_float_missing_anchor_does_not_mutate_source() {
+    let src = json!({"session_id":SPIKE,"windows":[{"window_id":SOURCE,"layers":[{"kind":"tiled","blocks":[{"block_id":PANE}]}]}]});
+    let dst = json!({"session_id":"dst","windows":[{"window_id":"target","layers":[{"kind":"floating","blocks":[{"block_id":"float"}]}]}]});
+    let (rex, r) = setup(&snapshot(&[src, dst.clone()]), None);
+    reply(&r, &["whoami", "--json"], Ok("{\"api_revision\":37}"));
+    rex.check_api_revision().unwrap();
+    reply(
+        &r,
+        &["session", "inspect", "dst", "--json"],
+        Ok(&dst.to_string()),
+    );
+    let cfg = FloatingPaneConfig {
+        width: 50,
+        height: 50,
+        position: FloatingPosition::Centre,
+    };
+    assert_eq!(
+        rex.float_pane_in_window(PANE, "target", &cfg)
+            .unwrap_err()
+            .to_string(),
+        "Rex target window has no tiled block"
+    );
+    assert_eq!(r.calls().len(), 3);
+    assert!(r.calls().iter().all(|c| !c.args.iter().any(|a| a == "api")));
+}
+
+#[test]
+fn older_revision_refuses_all_cross_session_move_apis_without_mutation() {
+    let view = snapshot(&[
+        json!({"session_id":"src","windows":[{"window_id":"source","layers":[{"kind":"tiled","blocks":[{"block_id":"pane"}]}]}]}),
+        json!({"session_id":"dst","windows":[{"window_id":"target","layers":[{"kind":"tiled","blocks":[{"block_id":"anchor"}]}]}]}),
+    ]);
+    let (rex, r) = setup(&view, None);
+    reply(&r, &["whoami", "--json"], Ok("{\"api_revision\":36}"));
+    rex.check_api_revision().unwrap();
+    let tree = rex.tree().unwrap();
+    let src = &tree.sessions[0].windows[0].panes[0].id;
+    let dst = &tree.sessions[1];
+    let cfg = FloatingPaneConfig {
+        width: 50,
+        height: 50,
+        position: FloatingPosition::Centre,
+    };
+    let before = r.calls().len();
+    for result in [
+        rex.move_pane_to_new_session(src, None, None).map(|_| ()),
+        rex.move_pane_to_new_window(src, &dst.id, None).map(|_| ()),
+        rex.float_pane_in_window(src, &dst.windows[0].id, &cfg),
+    ] {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "rex does not allow moving panes to different session"
+        );
+    }
+    assert_eq!(r.calls().len(), before);
+}
+
 #[test]
 fn non_terminal_capture_uses_cached_snapshot_without_runner_calls() {
     let view = snapshot(&[

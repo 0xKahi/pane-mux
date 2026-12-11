@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     config::settings::{FloatingPaneConfig, FloatingPosition},
-    mux::{Current, Level, Mux, Session, Target, Tree},
+    mux::{Current, Level, Mux, Pane, Session, Target, Tree},
 };
 
 #[derive(Deserialize)]
@@ -43,6 +43,20 @@ struct Created {
 
 const MIN_API_REVISION: u32 = 18;
 const CAPTURE_BUDGET: u32 = 131_072;
+
+#[derive(Clone, Copy)]
+enum RexFeature {
+    VisibleScreenCapture,
+    TransferWindow,
+}
+
+impl RexFeature {
+    const fn min_revision(self) -> u32 {
+        match self {
+            Self::VisibleScreenCapture | Self::TransferWindow => 37,
+        }
+    }
+}
 
 #[derive(Default)]
 struct SnapshotCache {
@@ -145,6 +159,13 @@ impl RexCli {
         self.snapshot_cache.borrow_mut().api_revision = Some(api_revision);
         self.endpoint.replace(endpoint);
         Ok(())
+    }
+
+    fn supports(&self, feature: RexFeature) -> bool {
+        self.snapshot_cache
+            .borrow()
+            .api_revision
+            .is_some_and(|revision| revision >= feature.min_revision())
     }
 
     pub fn with_history_path(mut self, path: PathBuf) -> Self {
@@ -503,7 +524,7 @@ impl Mux for RexCli {
             "session_id": location.session_id,
             "block_id": pane_id,
             "budget": CAPTURE_BUDGET,
-            "visible": self.snapshot_cache.borrow().api_revision.is_some_and(|revision| revision >= 37),
+            "visible": self.supports(RexFeature::VisibleScreenCapture),
         })
         .to_string();
         let capture: Capture = self.json(
@@ -523,7 +544,7 @@ impl Mux for RexCli {
     }
 
     fn cross_session_moves(&self) -> bool {
-        false
+        self.supports(RexFeature::TransferWindow)
     }
 
     fn current(&self) -> Result<Option<Current>> {
@@ -556,11 +577,46 @@ impl Mux for RexCli {
 
     fn move_pane_to_new_session(
         &self,
-        _pane_id: &str,
-        _session_name: Option<&str>,
-        _window_name: Option<&str>,
+        pane_id: &str,
+        session_name: Option<&str>,
+        window_name: Option<&str>,
     ) -> Result<(String, String)> {
-        bail!(CROSS_SESSION)
+        ensure!(self.supports(RexFeature::TransferWindow), CROSS_SESSION);
+        let source = self.locate_pane(pane_id)?;
+        let mut args = json!({});
+        if let Some(name) = session_name {
+            args["label"] = json!(name);
+        }
+        let created: Created = self.api(None, "session.create", args)?;
+        let dst = created.session_id;
+        match self.move_to_session(&source, &dst, window_name) {
+            Ok(window) => Ok((dst, window)),
+            Err(MoveFailure::BeforeTransfer(err)) => {
+                Err(with_cleanup(err, self.kill_session(&dst)))
+            }
+            Err(MoveFailure::TransferFailed { window, error }) => {
+                // A timed-out transfer may actually have succeeded. Only a
+                // confirmed empty destination is safe to destroy.
+                match self.session_view(&dst) {
+                    Ok(view) if view.windows.is_empty() => {
+                        Err(with_cleanup(error, self.kill_session(&dst)))
+                    }
+                    inspected => {
+                        let error = with_cleanup(error, inspected.map(|_| ()));
+                        Err(error.context(format!(
+                            "Rex move kept new session {dst}; pane may be in window {window}"
+                        )))
+                    }
+                }
+            }
+            Err(MoveFailure::AfterTransfer { window, error }) => {
+                // Transfer succeeded; never destroy its destination on a
+                // later cleanup or focus failure.
+                Err(error.context(format!(
+                    "Rex move kept new session {dst} with pane in window {window}"
+                )))
+            }
+        }
     }
 
     fn move_pane_to_new_window(
@@ -570,28 +626,16 @@ impl Mux for RexCli {
         name: Option<&str>,
     ) -> Result<String> {
         let source = self.locate_pane(pane)?;
-        ensure!(source.session_id == session, CROSS_SESSION);
-        let before = self.session_view(session)?;
-        let new = self.create_window(session, name)?;
-        let Some(placeholder) = new.block_ids.first() else {
-            self.close_window(session, &new.window_id)
-                .context("could not clean up Rex move window")?;
-            bail!("Rex did not create a placeholder block");
-        };
-        if let Err(err) = self.move_block(session, pane, placeholder) {
-            // A failed/timed-out request might still have moved the pane.
-            // Close only the placeholder, never a window that may contain it.
-            let cleanup = self.close_block(session, placeholder);
-            let restore = self.finish_move(&before, &[&source.window_id, &new.window_id]);
-            return Err(with_cleanup(with_cleanup(err, cleanup), restore));
+        if source.session_id != session {
+            return self
+                .move_to_session(&source, session, name)
+                .map_err(MoveFailure::into_error);
         }
-        let remove = self.close_block(session, placeholder).or_else(|err| {
-            self.close_block(session, placeholder)
-                .map_err(|retry| with_cleanup(err, Err(retry)))
-        });
+        let before = self.session_view(session)?;
+        let new = self.isolate(pane, &source, &before, name)?;
         let restore = self.finish_move(&before, &[&source.window_id]);
-        combine(remove, restore)?;
-        Ok(new.window_id)
+        combine(new.1, restore)?;
+        Ok(new.0)
     }
 
     fn float_pane_in_window(
@@ -602,29 +646,17 @@ impl Mux for RexCli {
     ) -> Result<()> {
         let source = self.locate_pane(pane)?;
         let session = self.window_session(window_id)?;
-        ensure!(source.session_id == session, CROSS_SESSION);
+        if source.session_id != session {
+            return self.float_across_sessions(pane, &source, &session, window_id, floating);
+        }
         if source.window_id == window_id {
             return Ok(());
         }
         let before = self.session_view(&session)?;
-        let window = before
-            .windows
-            .iter()
-            .find(|w| w.id == window_id)
-            .with_context(|| format!("window not found: {window_id}"))?;
-        let anchor = window
-            .panes
-            .iter()
-            .find(|p| p.active && !p.floating)
-            .or_else(|| window.panes.iter().find(|p| !p.floating))
-            .context("Rex target window has no tiled block")?;
-        let operation = self.move_block(&session, pane, &anchor.id).and_then(|()| {
-            self.mutate(
-                &session,
-                "session.float_block",
-                json!({"block_id":pane, "bounds":bounds(floating)}),
-            )
-        });
+        let anchor = tiled_anchor(&before, window_id)?;
+        let operation = self
+            .move_block(&session, pane, &anchor.id)
+            .and_then(|()| self.float_block(&session, pane, floating));
         let restore = self.finish_move(&before, &[&source.window_id]);
         combine(operation, restore)
     }
@@ -675,6 +707,173 @@ impl Mux for RexCli {
     }
 }
 
+impl RexCli {
+    // Return placeholder cleanup separately so same-session cleanup remains
+    // unchanged while cross-session callers can stop before transferring.
+    fn isolate(
+        &self,
+        pane: &str,
+        source: &Current,
+        before: &Session,
+        name: Option<&str>,
+    ) -> Result<(String, Result<()>)> {
+        let session = &source.session_id;
+        let new = self.create_window(session, name)?;
+        let Some(placeholder) = new.block_ids.first() else {
+            return Err(with_cleanup(
+                anyhow::anyhow!("Rex did not create a placeholder block"),
+                self.close_window(session, &new.window_id)
+                    .context("could not clean up Rex move window"),
+            ));
+        };
+        if let Err(err) = self.move_block(session, pane, placeholder) {
+            // A failed/timed-out request might still have moved the pane.
+            // Close only the placeholder, never a window that may contain it.
+            let cleanup = self.close_block(session, placeholder);
+            let restore = self.finish_move(before, &[&source.window_id, &new.window_id]);
+            return Err(with_cleanup(with_cleanup(err, cleanup), restore));
+        }
+        let remove = self.close_block(session, placeholder).or_else(|err| {
+            self.close_block(session, placeholder)
+                .map_err(|retry| with_cleanup(err, Err(retry)))
+        });
+        Ok((new.window_id, remove))
+    }
+
+    fn transfer(&self, source: &Current, dst: &str, window: &str) -> Result<()> {
+        self.mutate(&source.session_id, "session.transfer_window",
+            json!({"session_id":source.session_id,"window_id":window,"to_session_id":dst,"focus":false}))
+    }
+
+    fn isolate_for_transfer(
+        &self,
+        pane: &str,
+        source: &Current,
+        before: &Session,
+        name: Option<&str>,
+    ) -> Result<String> {
+        let (window, remove) = self.isolate(pane, source, before, name)?;
+        if let Err(err) = remove {
+            return Err(with_cleanup(
+                err.context(format!("Rex move left pane in window {window}")),
+                self.finish_move(before, &[&source.window_id]),
+            ));
+        }
+        Ok(window)
+    }
+
+    fn move_to_session(
+        &self,
+        source: &Current,
+        dst: &str,
+        name: Option<&str>,
+    ) -> std::result::Result<String, MoveFailure> {
+        let (before_src, before_dst, window) = (|| -> Result<_> {
+            ensure!(self.supports(RexFeature::TransferWindow), CROSS_SESSION);
+            let before_src = self.session_view(&source.session_id)?;
+            let before_dst = self.session_view(dst)?;
+            let window = self.isolate_for_transfer(&source.pane_id, source, &before_src, name)?;
+            Ok((before_src, before_dst, window))
+        })()
+        .map_err(MoveFailure::BeforeTransfer)?;
+        let transfer = self
+            .transfer(source, dst, &window)
+            .with_context(|| format!("Rex transfer failed; pane may remain in window {window}"));
+        let cleanup = self.finish_move(&before_src, &[&source.window_id]);
+        if let Err(error) = transfer {
+            return Err(MoveFailure::TransferFailed {
+                window,
+                error: with_cleanup(error, cleanup),
+            });
+        }
+        let restore = if before_dst.windows.iter().any(|window| window.active) {
+            self.session_view(dst)
+                .and_then(|after| self.restore_focus(&before_dst, &after))
+        } else {
+            Ok(())
+        };
+        combine(cleanup, restore).map_err(|error| MoveFailure::AfterTransfer {
+            window: window.clone(),
+            error,
+        })?;
+        Ok(window)
+    }
+
+    fn float_block(&self, session: &str, pane: &str, floating: &FloatingPaneConfig) -> Result<()> {
+        self.mutate(
+            session,
+            "session.float_block",
+            json!({"block_id":pane,"bounds":bounds(floating)}),
+        )
+    }
+
+    fn float_across_sessions(
+        &self,
+        pane: &str,
+        source: &Current,
+        dst: &str,
+        window_id: &str,
+        floating: &FloatingPaneConfig,
+    ) -> Result<()> {
+        ensure!(self.supports(RexFeature::TransferWindow), CROSS_SESSION);
+        let before_dst = self.session_view(dst)?;
+        let anchor = tiled_anchor(&before_dst, window_id)?;
+        let before_src = self.session_view(&source.session_id)?;
+        let tmp = self.isolate_for_transfer(pane, source, &before_src, None)?;
+        if let Err(err) = self.transfer(source, dst, &tmp) {
+            return Err(with_cleanup(
+                err.context(format!(
+                    "Rex transfer failed; pane may remain in window {tmp}"
+                )),
+                self.finish_move(&before_src, &[&source.window_id]),
+            ));
+        }
+        let operation = self
+            .move_block(dst, pane, &anchor.id)
+            .with_context(|| format!("Rex move failed; pane may remain in window {tmp}"))
+            .and_then(|()| self.float_block(dst, pane, floating));
+        let source_cleanup = self.finish_move(&before_src, &[&source.window_id]);
+        let dst_cleanup = self.finish_move(&before_dst, &[&tmp]);
+        combine(combine(operation, source_cleanup), dst_cleanup)
+    }
+}
+
+enum MoveFailure {
+    BeforeTransfer(anyhow::Error),
+    TransferFailed {
+        window: String,
+        error: anyhow::Error,
+    },
+    AfterTransfer {
+        window: String,
+        error: anyhow::Error,
+    },
+}
+
+impl MoveFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::BeforeTransfer(error)
+            | Self::TransferFailed { error, .. }
+            | Self::AfterTransfer { error, .. } => error,
+        }
+    }
+}
+
+fn tiled_anchor<'a>(session: &'a Session, window_id: &str) -> Result<&'a Pane> {
+    let window = session
+        .windows
+        .iter()
+        .find(|window| window.id == window_id)
+        .with_context(|| format!("window not found: {window_id}"))?;
+    window
+        .panes
+        .iter()
+        .find(|pane| pane.active && !pane.floating)
+        .or_else(|| window.panes.iter().find(|pane| !pane.floating))
+        .context("Rex target window has no tiled block")
+}
+
 fn with_cleanup(err: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
     match cleanup {
         Ok(()) => err,
@@ -718,6 +917,50 @@ mod tests {
     use crate::rex::{FixtureCall, FixtureRunner};
 
     const WHOAMI: &[&str] = &["--autostart=false", "--timeout", "5s", "whoami", "--json"];
+
+    #[test]
+    fn revision_features_require_known_revision_37() {
+        let client = RexCli::with_runner(None, None, FixtureRunner::default());
+        for (revision, expected) in [(None, false), (Some(36), false), (Some(37), true)] {
+            client.snapshot_cache.borrow_mut().api_revision = revision;
+            assert_eq!(client.supports(RexFeature::VisibleScreenCapture), expected);
+            assert_eq!(client.cross_session_moves(), expected);
+        }
+    }
+
+    #[test]
+    fn transfer_fixtures_parse_and_errors_surface_verbatim() {
+        #[derive(Deserialize)]
+        struct Transferred {
+            revision: u32,
+            to_revision: u32,
+        }
+        let transfer: Transferred =
+            serde_json::from_str(include_str!("fixtures/api_transfer_window.json")).unwrap();
+        assert_eq!((transfer.revision, transfer.to_revision), (6, 3));
+        let created: Created =
+            serde_json::from_str(include_str!("fixtures/api_create_empty.json")).unwrap();
+        assert_eq!(
+            created.session_id,
+            "session:00000000-0000-7000-8000-000000000061"
+        );
+        for stderr in [
+            include_str!("fixtures/api_transfer_window_same_session.txt"),
+            include_str!("fixtures/api_transfer_window_session_not_found.txt"),
+            include_str!("fixtures/api_transfer_window_window_not_found.txt"),
+        ] {
+            let runner = FixtureRunner::default();
+            runner.reply(WHOAMI, Err(RunnerError::Exit(stderr.into())));
+            let client = RexCli::with_runner(None, None, runner);
+            assert_eq!(
+                client
+                    .run(&["whoami", "--json"], &[])
+                    .unwrap_err()
+                    .to_string(),
+                stderr.trim()
+            );
+        }
+    }
 
     #[test]
     fn check_api_revision_accepts_supported_server() {

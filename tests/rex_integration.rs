@@ -312,6 +312,7 @@ fn live_rex_tree_targets_moves_and_cross_session_refusal() {
     // The invoking block is in our own session and is not the block being moved.
     // No user history is read or written, and no app actions are issued.
     let rex = RexCli::with_runner(Some(server), Some(anchor.clone()), ProcessRunner);
+    rex.check_api_revision().unwrap();
     let tree = rex.tree().unwrap();
     let listed = tree.sessions.iter().find(|s| s.id == a).unwrap();
     assert_eq!(listed.name, label);
@@ -409,27 +410,244 @@ fn live_rex_tree_targets_moves_and_cross_session_refusal() {
     assert_eq!(layer["bounds"], serde_json::json!([0.25, 0.25, 0.5, 0.5]));
     assert_eq!(foreground(&rex, &a, block)["pid"], pid);
 
-    let before_b = inspect(&rex, &b);
-    let b_window = before_b["windows"][0]["window_id"].as_str().unwrap();
-    let mut state = State::new(
-        opts,
-        rex.tree().unwrap(),
-        rex.current().unwrap(),
-        rex.suppressed_pane(),
-    );
-    state.session = Some(b.clone());
-    state.window = Some(b_window.into());
-    state.focus = Level::Pane;
-    assert_eq!(state.apply(&Action::Paste, &rex), None);
-    assert_eq!(
-        state.message.as_deref(),
-        Some("rex does not allow moving panes to different session")
-    );
-    assert_eq!(state.cut.as_deref(), Some(block));
-    assert!(state.popup.is_none());
-    assert_eq!(inspect(&rex, &a), after_a);
-    assert_eq!(inspect(&rex, &b), before_b);
-
+    if !rex.cross_session_moves() {
+        let before_b = inspect(&rex, &b);
+        let b_window = before_b["windows"][0]["window_id"].as_str().unwrap();
+        let mut state = State::new(
+            opts,
+            rex.tree().unwrap(),
+            rex.current().unwrap(),
+            rex.suppressed_pane(),
+        );
+        state.session = Some(b.clone());
+        state.window = Some(b_window.into());
+        state.focus = Level::Pane;
+        assert_eq!(state.apply(&Action::Paste, &rex), None);
+        assert_eq!(
+            state.message.as_deref(),
+            Some("rex does not allow moving panes to different session")
+        );
+        assert_eq!(state.cut.as_deref(), Some(block));
+        assert!(state.popup.is_none());
+        assert_eq!(inspect(&rex, &a), after_a);
+        assert_eq!(inspect(&rex, &b), before_b);
+    }
     sessions.destroy_all();
     assert!(sessions.ids.is_empty(), "test sessions must be destroyed");
+}
+
+// Check the opt-in and server revision before creating any throwaway sessions.
+fn cross_session_test_sessions() -> Option<Sessions> {
+    if std::env::var("PANE_MUX_REX_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipping live Rex cross-session test; set PANE_MUX_REX_TESTS=1");
+        return None;
+    }
+    let server = std::env::var("REX_SERVER").expect("set REX_SERVER to a running Rex server");
+    assert!(!server.trim().is_empty(), "REX_SERVER must not be blank");
+    let rex = RexCli::with_runner(Some(server), None, ProcessRunner);
+    rex.check_api_revision().unwrap();
+    if !rex.cross_session_moves() {
+        eprintln!("skipping live Rex cross-session test; server lacks cross-session moves");
+        return None;
+    }
+    Some(Sessions {
+        rex,
+        ids: Vec::new(),
+    })
+}
+
+// Leave a keeper window so source-window cleanup and stray transfer windows can
+// be checked independently of how Rex lists an entirely empty session.
+fn running_move_source(rex: &RexCli, id: &str) -> (String, String, u64) {
+    let initial = session(rex, id);
+    let window = initial.windows[0].id.clone();
+    let anchor = &initial.windows[0].panes[0].id;
+    rex.new_window(id, Some("Keeper")).unwrap();
+    let created = json(
+        rex,
+        &[
+            "split",
+            "-s",
+            id,
+            "-b",
+            anchor,
+            "--focus=false",
+            "--shell=none",
+            "--label",
+            "Cross-session move",
+            "--json",
+            "--",
+            "sleep",
+            "300",
+        ],
+    );
+    let block = created["block_ids"][0].as_str().unwrap().to_owned();
+    rex.kill_pane(anchor).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        let process = foreground(rex, id, &block);
+        if process["name"] == "sleep" {
+            break process["pid"].as_u64().unwrap();
+        }
+        assert!(Instant::now() < deadline, "sleep did not start: {process}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    (window, block, pid)
+}
+
+fn assert_source_window_closed(rex: &RexCli, id: &str, source_window: &str) {
+    let source = session(rex, id);
+    assert!(source.windows.iter().all(|w| w.id != source_window));
+    assert_eq!(
+        source.windows.len(),
+        1,
+        "only the keeper window must remain"
+    );
+    assert_eq!(source.windows[0].name, "Keeper");
+}
+
+#[test]
+#[ignore = "needs PANE_MUX_REX_TESTS=1 and a running Rex API revision 37+ server"]
+fn live_rex_move_pane_to_new_session() {
+    let Some(mut sessions) = cross_session_test_sessions() else {
+        return;
+    };
+    let label = format!("pane-mux-cross-new-session-{}", std::process::id());
+    let source = sessions.create(&label);
+    let (source_window, block, pid) = running_move_source(&sessions.rex, &source);
+    let destination_label = format!("{label}-destination");
+    let (destination, window) = sessions
+        .rex
+        .move_pane_to_new_session(&block, Some(&destination_label), Some("Transferred"))
+        .unwrap();
+    // Register before any assertions, so unwinding also destroys this session.
+    sessions.ids.push(destination.clone());
+
+    let rex = &sessions.rex;
+    let after = session(rex, &destination);
+    assert_eq!(after.name, destination_label);
+    assert_eq!(after.windows.len(), 1, "no placeholder window may remain");
+    assert_eq!(after.windows[0].id, window);
+    assert_eq!(after.windows[0].name, "Transferred");
+    assert_eq!(
+        after.windows[0].panes.len(),
+        1,
+        "no placeholder block may remain"
+    );
+    assert_eq!(after.windows[0].panes[0].id, block);
+    assert!(!after.windows[0].panes[0].floating);
+    assert_eq!(foreground(rex, &destination, &block)["pid"], pid);
+    assert_source_window_closed(rex, &source, &source_window);
+}
+
+#[test]
+#[ignore = "needs PANE_MUX_REX_TESTS=1 and a running Rex API revision 37+ server"]
+fn live_rex_move_pane_to_another_session_new_window() {
+    let Some(mut sessions) = cross_session_test_sessions() else {
+        return;
+    };
+    let label = format!("pane-mux-cross-new-window-{}", std::process::id());
+    let source = sessions.create(&label);
+    let destination = sessions.create(&format!("{label}-destination"));
+    let rex = &sessions.rex;
+    let (source_window, block, pid) = running_move_source(rex, &source);
+    let before = session(rex, &destination);
+    let before_view = inspect(rex, &destination);
+    let window = rex
+        .move_pane_to_new_window(&block, &destination, Some("Transferred"))
+        .unwrap();
+
+    let after = session(rex, &destination);
+    assert_eq!(
+        inspect(rex, &destination)["active_window_id"],
+        before_view["active_window_id"]
+    );
+    assert_eq!(after.windows.len(), before.windows.len() + 1);
+    for original in &before.windows {
+        assert!(after.windows.iter().any(|w| w.id == original.id));
+    }
+    let moved = after.windows.iter().find(|w| w.id == window).unwrap();
+    assert_eq!(moved.name, "Transferred");
+    assert_eq!(moved.panes.len(), 1, "no placeholder block may remain");
+    assert_eq!(moved.panes[0].id, block);
+    assert!(!moved.panes[0].floating);
+    assert_eq!(foreground(rex, &destination, &block)["pid"], pid);
+    assert_source_window_closed(rex, &source, &source_window);
+}
+
+#[test]
+#[ignore = "needs PANE_MUX_REX_TESTS=1 and a running Rex API revision 37+ server"]
+fn live_rex_float_pane_in_another_session_window() {
+    let Some(mut sessions) = cross_session_test_sessions() else {
+        return;
+    };
+    let label = format!("pane-mux-cross-float-{}", std::process::id());
+    let source = sessions.create(&label);
+    let destination = sessions.create(&format!("{label}-destination"));
+    let rex = &sessions.rex;
+    let (source_window, block, pid) = running_move_source(rex, &source);
+    let before = session(rex, &destination);
+    let before_view = inspect(rex, &destination);
+    let target = &before.windows[0];
+    rex.float_pane_in_window(
+        &block,
+        &target.id,
+        &FloatingPaneConfig {
+            width: 50,
+            height: 50,
+            position: FloatingPosition::Centre,
+        },
+    )
+    .unwrap();
+
+    let after = session(rex, &destination);
+    let after_view = inspect(rex, &destination);
+    assert_eq!(
+        after_view["active_window_id"],
+        before_view["active_window_id"]
+    );
+    let window = after_view["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["window_id"] == target.id)
+        .unwrap();
+    let layer = window["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| {
+            l["kind"] == "floating"
+                && l["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["block_id"] == block)
+        })
+        .unwrap();
+    let bounds = layer["bounds"].as_array().unwrap();
+    assert_eq!(bounds.len(), 4);
+    for (actual, expected) in bounds.iter().zip([0.25, 0.25, 0.5, 0.5]) {
+        let actual = actual.as_f64().unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "floating bound {actual} differs from configured {expected}"
+        );
+    }
+    assert_eq!(
+        after.windows.len(),
+        before.windows.len(),
+        "no temporary window may remain"
+    );
+    for original in &before.windows {
+        assert!(after.windows.iter().any(|w| w.id == original.id));
+    }
+    let moved = after.windows.iter().find(|w| w.id == target.id).unwrap();
+    assert_eq!(moved.panes.len(), target.panes.len() + 1);
+    assert!(moved.panes.iter().any(|p| p.id == block && p.floating));
+    for original in &target.panes {
+        assert!(moved.panes.iter().any(|p| p.id == original.id));
+    }
+    assert_eq!(foreground(rex, &destination, &block)["pid"], pid);
+    assert_source_window_closed(rex, &source, &source_window);
 }

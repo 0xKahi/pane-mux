@@ -78,10 +78,14 @@ prints a hint. Set `REX_CLIENT` to an app's label (for example, `jojo-mac`) or
 client ID to choose that app.
 
 `picker` prints a full Rex ID (`session:<uuid>`, `window:<uuid>`, or
-`block:<uuid>`), which Rex commands accept directly. Moves stay in the same
-session: an attempted cross-session paste shows
-`rex does not allow moving panes to different session` and keeps the picker
-open. For floating blocks, use Rex's built-in minimize rather than `pane-mux float`.
+`block:<uuid>`), which Rex commands accept directly. On Rex API revision 37+
+(Rex 1.0.2-preview.2+), panes can be pasted into a new session, a new window
+of another session, or floated into another session's window. Programs keep
+running, the app's displayed session stays unchanged, and emptied source
+windows close (an empty source session is left intact). Older servers refuse
+cross-session paste with `rex does not allow moving panes to different session`
+and keep the picker open. For floating blocks, use Rex's built-in minimize
+rather than `pane-mux float`.
 
 ## Configuration
 
