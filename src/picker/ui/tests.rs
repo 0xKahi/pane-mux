@@ -6,7 +6,7 @@ use crate::{
         PickerOptions,
         action::{Action, Case},
         finder::Finder,
-        test_fixtures::{preset_keymap, rex_shaped},
+        test_fixtures::{preset_keymap, rex_shaped, settle_preview},
     },
     tmux::{FakeTmux, sample_tree},
 };
@@ -58,7 +58,7 @@ fn fixture() -> (State, FakeTmux, Theme, PickerConfig, Keymap) {
             "%12",
             "\x1b[31mred output\x1b[0m\n\x1b[1;32mready\x1b[0m\n$ cargo test\nall tests passed\n",
         );
-    let state = State::load(
+    let mut state = State::load(
         PickerOptions {
             header: "[Pick session]".into(),
             ..PickerOptions::default()
@@ -67,6 +67,7 @@ fn fixture() -> (State, FakeTmux, Theme, PickerConfig, Keymap) {
         None,
     )
     .unwrap();
+    settle_preview(&mut state, &fake);
     let theme = Theme::from_toml(&preset::theme(), None).unwrap();
     let config = Config::from_toml(&preset::config(), None).unwrap().picker;
     let keymap = preset_keymap();
@@ -103,6 +104,7 @@ fn draw_width(
 
 fn press(state: &mut State, fake: &FakeTmux, keymap: &Keymap, key: &str) {
     state.handle_key(key.parse().unwrap(), keymap, fake);
+    settle_preview(state, fake);
 }
 
 fn add_row_indicators(state: &mut State) {
@@ -125,6 +127,7 @@ fn rex_rows_have_no_copy_mode_or_stash_indicators() {
         None,
     )
     .unwrap();
+    settle_preview(&mut state, &fake);
     let terminal = draw(&mut state, &fake, &theme, &config);
     let screen = terminal.backend().to_string();
     for label in ["home", "1: config", "2: pi", "1: nvim", "2: zsh"] {
@@ -444,6 +447,48 @@ fn top_75_layout_with_switch_header() {
 }
 
 #[test]
+fn pending_preview_placeholder() {
+    let (mut state, fake, theme, config, _) = fixture();
+    state = State::load(state.options.clone(), &fake, None).unwrap();
+    let terminal = draw(&mut state, &fake, &theme, &config);
+    insta::assert_snapshot!(terminal.backend());
+    let area = Block::bordered().inner(layout::areas(Rect::new(0, 0, 80, 24), &config).preview);
+    let y = area.y + area.height.saturating_sub(1) / 2;
+    let x = area.x + (area.width - 3).div_ceil(2);
+    assert_eq!(terminal.backend().buffer()[(x, y)].symbol(), ".");
+    assert!(
+        terminal.backend().buffer()[(x, y)]
+            .modifier
+            .contains(Modifier::DIM)
+    );
+}
+
+#[test]
+fn permanent_preview_placeholders_are_not_dimmed_even_with_pending_deadline() {
+    for empty in [false, true] {
+        let (mut state, fake, theme, config, _) = fixture();
+        if empty {
+            state.tree = Tree::default();
+        } else {
+            state.suppressed_pane = state.preview.pane_id.clone();
+        }
+        state.preview_due = Some(std::time::Instant::now());
+        let terminal = draw(&mut state, &fake, &theme, &config);
+        let area = Block::bordered().inner(layout::areas(Rect::new(0, 0, 80, 24), &config).preview);
+        let y = area.y + area.height.saturating_sub(1) / 2;
+        let mut found_text = false;
+        for x in area.x..area.right() {
+            let cell = &terminal.backend().buffer()[(x, y)];
+            if cell.symbol() != " " {
+                found_text = true;
+                assert!(!cell.modifier.contains(Modifier::DIM));
+            }
+        }
+        assert!(found_text);
+    }
+}
+
+#[test]
 fn coloured_preview_preserves_ansi_styles() {
     let (mut state, fake, theme, config, _) = fixture();
     let terminal = draw(&mut state, &fake, &theme, &config);
@@ -590,6 +635,7 @@ fn long_columns_scroll_selected_row_into_view() {
     let fake = FakeTmux::new(sample_tree(&refs));
     state.refresh(&fake).unwrap();
     state.apply(&Action::Arrow(crate::picker::action::Step::Bot), &fake);
+    settle_preview(&mut state, &fake);
     let terminal = draw(&mut state, &fake, &theme, &config);
     insta::assert_snapshot!(terminal.backend());
 }

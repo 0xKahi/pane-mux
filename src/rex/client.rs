@@ -1,4 +1,9 @@
-use std::{cell::RefCell, io::ErrorKind, path::PathBuf, time::Duration};
+use std::{
+    cell::RefCell,
+    io::ErrorKind,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -41,6 +46,16 @@ struct Created {
     session_id: String,
 }
 
+pub(super) fn refresh_interval_for(endpoint: Option<&str>, last: Option<Duration>) -> Duration {
+    if endpoint.is_some_and(|endpoint| endpoint.starts_with("unix://")) {
+        Duration::from_secs(1)
+    } else {
+        last.unwrap_or_default()
+            .saturating_mul(4)
+            .max(Duration::from_secs(2))
+    }
+}
+
 const MIN_API_REVISION: u32 = 18;
 const CAPTURE_BUDGET: u32 = 131_072;
 
@@ -60,6 +75,7 @@ impl RexFeature {
 
 #[derive(Default)]
 struct SnapshotCache {
+    last_duration: Option<Duration>,
     api_revision: Option<u32>,
     tree: Option<Tree>,
     non_terminal_blocks: std::collections::HashSet<String>,
@@ -106,6 +122,10 @@ impl RexCli {
             last_current: RefCell::default(),
             self_owner: RefCell::default(),
         }
+    }
+
+    pub(super) fn last_snapshot_duration(&self) -> Option<Duration> {
+        self.snapshot_cache.borrow().last_duration
     }
 
     pub fn run(&self, args: &[&str], env_remove: &[&str]) -> Result<String> {
@@ -486,8 +506,10 @@ impl Mux for RexCli {
     }
 
     fn tree(&self) -> Result<Tree> {
-        let snapshot: Snapshot =
-            self.json(&["do", "-e", SCRIPT, "--json"], UNSCOPED, "snapshot")?;
+        let started = Instant::now();
+        let snapshot = self.json::<Snapshot>(&["do", "-e", SCRIPT, "--json"], UNSCOPED, "snapshot");
+        self.snapshot_cache.borrow_mut().last_duration = Some(started.elapsed());
+        let snapshot = snapshot?;
         let non_terminal_blocks = snapshot.non_terminal_blocks();
         let (mut tree, self_block) = snapshot.into_tree(self.block.as_deref());
         let endpoint = self.endpoint.borrow();
@@ -496,8 +518,12 @@ impl Mux for RexCli {
             self.history_path.as_deref(),
             self.server.as_deref().or(endpoint.as_deref()),
         );
-        let api_revision = self.snapshot_cache.borrow().api_revision;
+        let cache = self.snapshot_cache.borrow();
+        let api_revision = cache.api_revision;
+        let last_duration = cache.last_duration;
+        drop(cache);
         self.snapshot_cache.replace(Box::new(SnapshotCache {
+            last_duration,
             api_revision,
             tree: Some(tree.clone()),
             non_terminal_blocks,
@@ -537,6 +563,16 @@ impl Mux for RexCli {
             capture.rows as usize,
             capture.partial,
         ))
+    }
+
+    fn refresh_interval(&self) -> Duration {
+        let endpoint = self.endpoint.borrow();
+        refresh_interval_for(
+            endpoint
+                .as_deref()
+                .or(self.server.as_deref().filter(|server| !server.is_empty())),
+            self.last_snapshot_duration(),
+        )
     }
 
     fn preview_interval(&self) -> Duration {

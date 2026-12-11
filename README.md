@@ -64,6 +64,11 @@ example, by typing it into an ordinary shell block), that block stays listed
 and shows a placeholder when previewed. Like tmux, the preview shows the
 block's visible screen, not its scrollback.
 
+While the picker is idle, Rex refreshes the tree about once per second on
+local (`unix://`) servers. Remote servers wait at least 2 seconds or four
+times the last snapshot's duration, whichever is longer, after each refresh
+finishes.
+
 To let `switch-session` change the app view, enable **Remote Control** in
 **Settings > General > Client Info**. If Remote Control is off or no app
 client is connected, pane-mux still focuses the target on the server, prints
@@ -135,6 +140,12 @@ Prints exactly one target after closing the UI. In tmux, that's a session name,
 `session:window_index`, or `session:window_index.pane_index`; in Rex, it's a
 full ID. Without a level flag, the focused column determines the output. The UI uses stderr (or
 `/dev/tty` when stderr is redirected), leaving stdout available for scripts.
+
+Queued keys are applied before redrawing. Pane previews settle after about 35 ms
+without input, showing a dim `...` while pending; the tree is drawn before the
+first capture. Periodic refresh waits for idle input and uses the backend's
+cadence: 300 ms for tmux, about 1 s for local Rex, and at least 2 s with adaptive
+backoff for remote Rex.
 
 Sessions are listed by name. Level flags are mutually exclusive:
 `pane-mux picker --session --pane` prints a usage error without opening the UI.

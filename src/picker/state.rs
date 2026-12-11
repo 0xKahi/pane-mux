@@ -8,7 +8,7 @@ use crossterm::event::KeyCode;
 use ratatui::text::Text;
 
 use super::{
-    REFRESH_TICK,
+    PREVIEW_DEBOUNCE, REFRESH_TICK,
     action::{Action, Case, Direction, Step},
     finder::Finder,
     options::{PickerOptions, SessionOrder},
@@ -85,6 +85,7 @@ pub struct State {
     pub window: Option<String>,
     pub pane: Option<String>,
     pub preview: Preview,
+    pub preview_due: Option<Instant>,
     last_capture: Option<Instant>,
     pub popup: Option<Popup>,
     pub finder: Option<Finder>,
@@ -119,6 +120,7 @@ impl State {
             window: None,
             pane: None,
             preview: Preview::default(),
+            preview_due: None,
             last_capture: None,
             popup: None,
             finder: None,
@@ -154,7 +156,7 @@ impl State {
         previous.or_else(|| sessions.first()).map(|s| s.id.clone())
     }
 
-    /// Load server data; a failed first capture is shown without aborting startup.
+    /// Load server data, leaving the first preview pending until after first paint.
     pub fn load(
         mut options: PickerOptions,
         tmux: &dyn Mux,
@@ -166,7 +168,9 @@ impl State {
         };
         sort_backend_names(&mut tree, options.order, tmux.kind());
         let mut state = Self::new(options, tree, tmux.current()?, suppressed_pane);
-        state.preview_or_message(tmux);
+        let now = Instant::now();
+        state.mark_preview_pending(now);
+        state.preview_due = state.preview_due.map(|_| now);
         Ok(state)
     }
 
@@ -403,6 +407,7 @@ impl State {
     }
 
     fn update_preview_at(&mut self, tmux: &dyn Mux, now: Instant) -> Result<bool> {
+        self.preview_due = None;
         let mut changed = false;
         let pane_id = self.selected_pane().map(|p| p.id.clone());
         if self.preview.pane_id != pane_id {
@@ -439,6 +444,44 @@ impl State {
         }
         self.clamp_scroll();
         Ok(changed)
+    }
+
+    /// Reset stale preview state immediately, but defer backend work until input settles.
+    pub fn mark_preview_pending(&mut self, now: Instant) {
+        let pane_id = self.selected_pane().map(|p| p.id.clone());
+        if pane_id.is_none() || self.preview_suppressed() {
+            self.preview.pane_id = pane_id;
+            self.preview.scroll = 0;
+            self.preview.set_content(String::new());
+            self.last_capture = None;
+            self.preview_due = None;
+            return;
+        }
+        if self.preview.pane_id == pane_id
+            && self.last_capture.is_some()
+            && self.preview_due.is_none()
+        {
+            return;
+        }
+        if self.preview.pane_id != pane_id {
+            self.preview.pane_id = pane_id;
+            self.preview.scroll = 0;
+            self.preview.set_content(String::new());
+            self.last_capture = None;
+        }
+        self.preview_due = Some(now + PREVIEW_DEBOUNCE);
+    }
+
+    /// Capture a pending preview once due; failures remain visible and nonfatal.
+    pub fn capture_due(&mut self, tmux: &dyn Mux, now: Instant) -> bool {
+        if !self.preview_due.is_some_and(|due| due <= now) {
+            return false;
+        }
+        self.last_capture = None;
+        if let Err(error) = self.update_preview_at(tmux, now) {
+            self.message = Some(error.to_string());
+        }
+        true
     }
 
     fn clamp_scroll(&mut self) {
@@ -480,7 +523,7 @@ impl State {
             && let Some(Popup::Input { value, .. }) = &mut self.popup
         {
             value.push(c);
-            self.input_changed(tmux);
+            self.input_changed();
         }
         None
     }
@@ -518,8 +561,8 @@ impl State {
                     self.message = None;
                 }
             }
-            Action::Arrow(_) | Action::Focus(_) | Action::Seek(_) => self.apply_focus(action, tmux),
-            Action::Find { .. } | Action::FindArrow { .. } => self.apply_find(action, tmux),
+            Action::Arrow(_) | Action::Focus(_) | Action::Seek(_) => self.apply_focus(action),
+            Action::Find { .. } | Action::FindArrow { .. } => self.apply_find(action),
             Action::Cut if self.popup.is_none() => self.cut_pane(),
             Action::Paste if self.popup.is_none() => match self.paste(tmux) {
                 Ok(exit) => return exit,
@@ -540,7 +583,7 @@ impl State {
         None
     }
 
-    fn apply_focus(&mut self, action: &Action, tmux: &dyn Mux) {
+    fn apply_focus(&mut self, action: &Action) {
         match action {
             Action::Arrow(step) => {
                 if let Some(Popup::Help { cursor, chords }) = &mut self.popup {
@@ -553,7 +596,7 @@ impl State {
                         .unwrap_or(0);
                     let next = moved(index, ids.len(), *step, self.list_height);
                     self.select(self.focus, ids.get(next).cloned());
-                    self.preview_or_message(tmux);
+                    self.mark_preview_pending(Instant::now());
                 }
             }
             Action::Focus(direction) if self.popup.is_none() => {
@@ -572,7 +615,7 @@ impl State {
                     (Level::Window, Direction::Prev) => Level::Session,
                     (level, _) => level,
                 };
-                self.preview_or_message(tmux);
+                self.mark_preview_pending(Instant::now());
             }
             Action::Seek(percent) => {
                 let delta = i32::from(self.preview_height) * i32::from(*percent) / 100;
@@ -584,7 +627,7 @@ impl State {
         }
     }
 
-    fn apply_find(&mut self, action: &Action, tmux: &dyn Mux) {
+    fn apply_find(&mut self, action: &Action) {
         match action {
             Action::Find { previous, case } => {
                 self.popup = Some(Popup::Input {
@@ -597,7 +640,7 @@ impl State {
             }
             Action::FindArrow { previous } => {
                 if let Some(finder) = &self.finder {
-                    self.find_jump(finder.clone(), *previous, false, tmux);
+                    self.find_jump(finder.clone(), *previous, false);
                 }
             }
             _ => {}
@@ -642,7 +685,7 @@ impl State {
                         }
                         _ => {}
                     }
-                    self.input_changed(tmux);
+                    self.input_changed();
                 }
             }
             _ => {}
@@ -650,18 +693,18 @@ impl State {
         None
     }
 
-    fn input_changed(&mut self, tmux: &dyn Mux) {
+    fn input_changed(&mut self) {
         if let Some(Popup::Input {
             value,
             purpose: InputPurpose::Find { previous, case },
             ..
         }) = &self.popup
         {
-            self.find_do(value.clone(), *previous, *case, tmux);
+            self.find_do(value.clone(), *previous, *case);
         }
     }
 
-    fn find_do(&mut self, query: String, previous: bool, case: Case, tmux: &dyn Mux) {
+    fn find_do(&mut self, query: String, previous: bool, case: Case) {
         if query.is_empty() {
             self.finder = None;
             return;
@@ -676,11 +719,11 @@ impl State {
         let Ok(finder) = Finder::new(query, case) else {
             return;
         };
-        self.find_jump(finder.clone(), previous, true, tmux);
+        self.find_jump(finder.clone(), previous, true);
         self.finder = Some(finder);
     }
 
-    fn find_jump(&mut self, finder: Finder, previous: bool, include: bool, tmux: &dyn Mux) {
+    fn find_jump(&mut self, finder: Finder, previous: bool, include: bool) {
         let names = self.names(self.focus);
         let cursor = names
             .iter()
@@ -693,7 +736,7 @@ impl State {
         };
         if let Some(id) = id {
             self.select(self.focus, Some(id));
-            self.preview_or_message(tmux);
+            self.mark_preview_pending(Instant::now());
         }
     }
 

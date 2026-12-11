@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{
     FixtureRunner, RexCli, RunnerError,
-    client::bounds,
+    client::{bounds, refresh_interval_for},
     history,
     snapshot::{CAPTURE, SCRIPT, Snapshot, UNSCOPED},
 };
@@ -82,6 +82,61 @@ fn capture_reply(r: &FixtureRunner, session: &str, block: &str, output: &str) {
 
 fn snapshot(sessions: &[Value]) -> String {
     json!({"sessions":sessions}).to_string()
+}
+
+#[test]
+fn refresh_interval_bounds_local_and_remote_snapshot_cadence() {
+    for (server, last, expected) in [
+        (Some("unix:///tmp/rex.sock"), None, 1_000),
+        (Some("unix:///tmp/rex.sock"), Some(900), 1_000),
+        (Some("https://rex.example"), None, 2_000),
+        (Some("https://rex.example"), Some(100), 2_000),
+        (Some("https://rex.example"), Some(900), 3_600),
+        (None, None, 2_000),
+    ] {
+        assert_eq!(
+            refresh_interval_for(server, last.map(Duration::from_millis)),
+            Duration::from_millis(expected)
+        );
+    }
+}
+
+#[test]
+fn refresh_interval_prefers_whoami_endpoint_and_falls_back_to_nonempty_server() {
+    for (server, endpoint, expected) in [
+        (None, Some("unix:///tmp/rex.sock"), 1),
+        (Some("https://rex.example"), Some("unix:///tmp/rex.sock"), 1),
+        (Some("/tmp/rex.sock"), Some("unix:///tmp/rex.sock"), 1),
+        (Some("local-profile"), Some("unix:///tmp/rex.sock"), 1),
+        (Some("unix:///tmp/rex.sock"), Some("https://rex.example"), 2),
+        (Some("unix:///tmp/rex.sock"), None, 1),
+        (Some(""), Some("unix:///tmp/rex.sock"), 1),
+        (Some(""), None, 2),
+    ] {
+        let runner = FixtureRunner::default();
+        let mut args = vec!["--autostart=false", "--timeout", "5s"];
+        if let Some(server) = server {
+            args.extend(["-S", server]);
+        }
+        args.extend(["whoami", "--json"]);
+        runner.reply(
+            &args,
+            Ok(json!({"api_revision":37,"endpoint":endpoint}).to_string()),
+        );
+        let rex = RexCli::with_runner(server.map(str::to_owned), None, runner.clone());
+        rex.check_api_revision().unwrap();
+        assert_eq!(rex.refresh_interval(), Duration::from_secs(expected));
+        assert_eq!(runner.calls().len(), 1);
+    }
+}
+
+#[test]
+fn tree_records_snapshot_duration() {
+    let (rex, runner) = setup(SNAPSHOT, None);
+    assert_eq!(rex.last_snapshot_duration(), None);
+    rex.tree().unwrap();
+    assert!(rex.last_snapshot_duration().is_some());
+    assert_eq!(runner.calls().len(), 1);
 }
 
 #[test]

@@ -2,7 +2,11 @@
 
 use std::time::Duration;
 
-const REFRESH_TICK: Duration = Duration::from_millis(300);
+/// Default tree refresh cadence (see `Mux::refresh_interval`).
+pub const REFRESH_TICK: Duration = Duration::from_millis(300);
+
+/// Quiet period before capturing a newly selected pane.
+pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(35);
 
 pub mod action;
 pub mod app;

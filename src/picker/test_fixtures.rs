@@ -4,6 +4,11 @@ use crate::{
     tmux::FakeTmux,
 };
 
+/// Settle pending previews without sleeping in state and rendering tests.
+pub(super) fn settle_preview(state: &mut super::State, mux: &dyn crate::mux::Mux) {
+    state.capture_due(mux, std::time::Instant::now() + super::PREVIEW_DEBOUNCE);
+}
+
 pub(super) fn preset_keymap() -> Keymap {
     Keymap::from_toml(&preset::keymap(), None).unwrap()
 }
