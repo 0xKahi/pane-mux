@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/0xKahi/pane-mux/compare/v0.4.6...v0.5.0) - 2026-12-19
+
+### Added
+
+- *(rex)* [**breaking**] add a live agent dashboard and provider usage view
+
 ## [0.4.6](https://github.com/0xKahi/pane-mux/compare/v0.4.5...v0.4.6) - 2026-12-11
 
 ### Other
