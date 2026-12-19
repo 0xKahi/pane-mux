@@ -10,7 +10,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{
-    ProcessRunner, Runner, RunnerError, history,
+    ProcessRunner, Runner, RunnerError,
+    agent_snapshot::{AGENT_SCRIPT, AgentSnapshot},
+    history,
     snapshot::{CAPTURE, SCRIPT, SessionView, Snapshot, UNSCOPED, pane_location},
 };
 use crate::{
@@ -56,6 +58,16 @@ pub(super) fn refresh_interval_for(endpoint: Option<&str>, last: Option<Duration
     }
 }
 
+pub(super) fn agent_poll_interval_for(endpoint: Option<&str>, last: Option<Duration>) -> Duration {
+    if endpoint.is_some_and(|endpoint| endpoint.starts_with("unix://")) {
+        Duration::from_secs(2)
+    } else {
+        last.unwrap_or_default()
+            .saturating_mul(4)
+            .max(Duration::from_secs(2))
+    }
+}
+
 const MIN_API_REVISION: u32 = 18;
 const CAPTURE_BUDGET: u32 = 131_072;
 
@@ -71,6 +83,15 @@ impl RexFeature {
             Self::VisibleScreenCapture | Self::TransferWindow => 37,
         }
     }
+}
+
+/// Send-safe configuration to construct an independent `RexCli` on a worker thread.
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    pub server: Option<String>,
+    pub block: Option<String>,
+    pub app_client: Option<String>,
+    pub endpoint: Option<String>,
 }
 
 #[derive(Default)]
@@ -197,6 +218,127 @@ impl RexCli {
     pub fn with_app_client(mut self, client: String) -> Self {
         self.app_client = Some(client);
         self
+    }
+
+    /// Extract Send-safe connection settings so a worker thread can build its own `RexCli`.
+    pub fn worker_config(&self) -> WorkerConfig {
+        WorkerConfig {
+            server: self.server.clone(),
+            block: self.block.clone(),
+            app_client: self.app_client.clone(),
+            endpoint: self.endpoint.borrow().clone(),
+        }
+    }
+
+    /// Construct a `RexCli` from `WorkerConfig` on a background thread.
+    pub fn from_worker_config(config: WorkerConfig) -> Self {
+        let mut client = Self::new(config.server, config.block);
+        client.app_client = config.app_client;
+        client.endpoint.replace(config.endpoint);
+        client
+    }
+
+    /// Query all Rex sessions, windows, layers, terminal processes, and OSC 7501 status records.
+    pub fn agent_snapshot(&self) -> Result<AgentSnapshot> {
+        let started = Instant::now();
+        let snapshot = self.json::<AgentSnapshot>(
+            &["do", "-e", AGENT_SCRIPT, "--json"],
+            UNSCOPED,
+            "agent snapshot",
+        );
+        self.snapshot_cache.borrow_mut().last_duration = Some(started.elapsed());
+        let snapshot = snapshot?;
+        if let Some(self_block) = self.block.as_deref() {
+            for session in &snapshot.sessions {
+                for window in &session.windows {
+                    for layer in &window.layers {
+                        if let Some(found) = layer.blocks.iter().find(|b| b.block_id == self_block)
+                        {
+                            self.self_owner.replace(found.owner.clone());
+                            self.last_current.replace(Some(Box::new(Current {
+                                session_id: session.session_id.clone(),
+                                window_id: window.window_id.clone(),
+                                pane_id: found.block_id.clone(),
+                            })));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Polling cadence for the agent dashboard (2s local, adaptive 4x duration remote).
+    pub fn agent_poll_interval(&self) -> Duration {
+        let endpoint = self.endpoint.borrow();
+        agent_poll_interval_for(
+            endpoint
+                .as_deref()
+                .or(self.server.as_deref().filter(|server| !server.is_empty())),
+            self.last_snapshot_duration(),
+        )
+    }
+
+    /// Unminimize a floating layer if needed, focus the target block, and ask the resolved
+    /// Rex app client to select its session and window without exiting.
+    ///
+    /// Returns `Ok(Some(warning))` when `session.select` fails (e.g. Remote Control disabled
+    /// or multiple ambiguous Rex app clients) after focusing the block.
+    pub fn jump_to_block(
+        &self,
+        session_id: &str,
+        session_label: &str,
+        window_id: &str,
+        block_id: &str,
+        minimized_layer_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut warnings = Vec::new();
+        if let Some(layer_id) = minimized_layer_id
+            && let Err(err) = self.mutate(
+                session_id,
+                "session.set_layer_state",
+                json!({
+                    "layer_id": layer_id,
+                    "state": "normal",
+                    "focus": true,
+                }),
+            )
+        {
+            warnings.push(format!("Could not unminimize layer: {err:#}"));
+        }
+        self.focus_block(session_id, block_id)?;
+        let left = self
+            .last_current
+            .borrow()
+            .as_deref()
+            .map(|c| c.session_id.clone());
+        if let Err(err) = self.select_app(left.as_deref(), session_id, Some(window_id)) {
+            let msg = if let Some(ambiguous) = err.downcast_ref::<AmbiguousApp>() {
+                format!(
+                    "Pane focused; tab switch failed: {ambiguous}. Set REX_CLIENT to choose one."
+                )
+            } else {
+                let text = format!("{err:#}");
+                if text.contains("SessionNotFoundOnServerError") {
+                    format!(
+                        "Pane focused; tab switch failed: Rex app couldn't find {session_label:?} on this server."
+                    )
+                } else if text.contains("no connected Rex app client") {
+                    format!(
+                        "Pane focused; tab switch failed: no connected Rex app client for {session_label:?}."
+                    )
+                } else if text
+                    .to_ascii_lowercase()
+                    .contains("remote control is disabled")
+                {
+                    "Pane focused; tab switch failed: enable Remote Control in Rex settings.".into()
+                } else {
+                    format!("Pane focused; tab switch failed for {session_label:?}: {text}")
+                }
+            };
+            warnings.push(msg);
+        }
+        Ok((!warnings.is_empty()).then(|| warnings.join(" | ")))
     }
 
     fn api<T: DeserializeOwned>(

@@ -86,6 +86,13 @@ impl Backend {
             Self::Rex(_) => None,
         }
     }
+
+    pub fn as_rex(&self) -> Option<&RexCli> {
+        match self {
+            Self::Rex(client) => Some(client),
+            Self::Tmux(_) => None,
+        }
+    }
 }
 
 /// Detect and open the active backend, checking availability on Rex.

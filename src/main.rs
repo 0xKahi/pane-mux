@@ -11,11 +11,20 @@ fn execute(cli: Cli) -> anyhow::Result<Outcome> {
     let loaded = config::load()?;
     const FLOAT_ONLY: &str =
         "`float` is tmux-only; use Rex's built-in minimize to manage floating panes";
+    const AGENT_DASHBOARD_ONLY: &str =
+        "`agent-dashboard` is Rex-only; run it inside Rex or set PANE_MUX_BACKEND=rex";
     let backend = if matches!(&cli.command, Command::Float { .. }) {
         // Reject unsupported commands without connecting to Rex.
         let env = mux::EnvSnapshot::from_env();
         if mux::detect(&env)? == mux::BackendKind::Rex {
             anyhow::bail!(FLOAT_ONLY);
+        }
+        mux::open_with_env(&env)?
+    } else if matches!(&cli.command, Command::AgentDashboard) {
+        // Reject unsupported commands without connecting to tmux.
+        let env = mux::EnvSnapshot::from_env();
+        if mux::detect(&env)? == mux::BackendKind::Tmux {
+            anyhow::bail!(AGENT_DASHBOARD_ONLY);
         }
         mux::open_with_env(&env)?
     } else {
@@ -43,6 +52,12 @@ fn execute(cli: Cli) -> anyhow::Result<Outcome> {
                     commands::float::run_toggle(target.as_deref(), float)
                 }
             }
+        }
+        Command::AgentDashboard => {
+            let rex = backend
+                .as_rex()
+                .ok_or_else(|| anyhow::anyhow!(AGENT_DASHBOARD_ONLY))?;
+            commands::agent_dashboard::run(rex)
         }
     }
 }

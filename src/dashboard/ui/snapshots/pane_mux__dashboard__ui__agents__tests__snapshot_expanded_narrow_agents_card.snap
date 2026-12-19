@@ -1,0 +1,22 @@
+---
+source: src/dashboard/ui/agents.rs
+expression: out
+---
+ ◈ pane-mux    Agents 1   Usage
+
+ ● 1 working
+ ╭ work · dev ──────────────────────────────── 1 agent  ▾ ╮
+ │▸[pi] Pi                                      ● working │
+ │  ..  Running tests                                     │
+ │────────────────────────────────────────────────────────│
+ │ pi-pane                                                │
+ │ claude-sonnet-4 ▮▮▮▯▯▯ medium                          │
+ │ Context   ▰▰▰▱▱▱▱▱  35%                                │
+ │ Activity                                               │
+ │ 14:02  › Fix unit tests                                │
+ │        ▸ read 4 files                                  │
+ │ 14:03  ~ src/main.rs ×2                                │
+ │                                                        │
+ ╰────────────────────────────────────────────────────────╯
+
+ ↵ Jump   Esc Back   Tab Usage   j/k Move
