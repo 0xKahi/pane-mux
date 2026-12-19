@@ -1,0 +1,16 @@
+---
+source: src/dashboard/ui/agents.rs
+expression: out
+---
+ ◈ pane-mux    Agents 0   Usage
+
+
+                                   ╭─────╮  z
+                                   │ – – │
+                                   ╰─────╯
+
+                                No agents running
+                          Watching Rex for new sessions
+
+
+ Tab Usage   q Quit

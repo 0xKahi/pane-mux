@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 
 use super::{
     FixtureRunner, RexCli, RunnerError,
-    client::{bounds, refresh_interval_for},
+    agent_snapshot::AGENT_SCRIPT,
+    client::{agent_poll_interval_for, bounds, refresh_interval_for},
     history,
     snapshot::{CAPTURE, SCRIPT, Snapshot, UNSCOPED},
 };
@@ -1906,4 +1907,244 @@ fn bounds_cover_all_thirteen_positions() {
             [x, y, 0.5, 0.25]
         );
     }
+}
+
+#[test]
+fn agent_poll_interval_bounds_local_and_remote_cadence() {
+    for (server, last, expected) in [
+        (Some("unix:///tmp/rex.sock"), None, 2_000),
+        (Some("unix:///tmp/rex.sock"), Some(9_000), 2_000),
+        (Some("https://remote:7443"), None, 2_000),
+        (Some("https://remote:7443"), Some(300), 2_000),
+        (Some("https://remote:7443"), Some(1_500), 6_000),
+    ] {
+        assert_eq!(
+            agent_poll_interval_for(server, last.map(Duration::from_millis)),
+            Duration::from_millis(expected),
+        );
+    }
+}
+
+#[test]
+fn agent_snapshot_deserializes_processes_program_status_and_vanished_blocks() {
+    let payload = json!({
+        "sessions": [{
+            "session_id": WORK,
+            "label": "work",
+            "active_window_id": WINDOW,
+            "windows": [{
+                "window_id": WINDOW,
+                "label": "agents",
+                "focused_block_id": HERE,
+                "layers": [
+                    {
+                        "layer_id": "layer:tiled",
+                        "kind": "tiled",
+                        "blocks": [
+                            {
+                                "block_id": HERE,
+                                "label": "pi",
+                                "creator_name": "com.superlogical.terminal",
+                                "owner": OWNER,
+                                "process": {
+                                    "foreground": {
+                                        "pid": 4242,
+                                        "name": "node",
+                                        "script": "/opt/bin/pi",
+                                        "cwd": "/tmp/repo"
+                                    },
+                                    "ancestors": [
+                                        {"pid": 1000, "name": "zsh"}
+                                    ]
+                                },
+                                "program_status": {
+                                    "records": [{
+                                        "state": "working",
+                                        "app": "pi",
+                                        "effective_app": "pi",
+                                        "msg": "Running tests",
+                                        "updated_at": "2026-12-17T02:00:00Z",
+                                        "owner": {"pid": 4242, "name": "node"}
+                                    }]
+                                }
+                            },
+                            {
+                                "block_id": "block:vanished",
+                                "label": "gone",
+                                "creator_name": "com.superlogical.terminal"
+                            }
+                        ]
+                    },
+                    {
+                        "layer_id": "layer:float-1",
+                        "kind": "floating",
+                        "state": "minimized",
+                        "blocks": [{
+                            "block_id": "block:claude",
+                            "label": "claude",
+                            "creator_name": "com.superlogical.terminal",
+                            "process": {
+                                "foreground": {"pid": 5555, "name": "claude"},
+                                "ancestors": {}
+                            },
+                            "program_status": {"records": {}}
+                        }]
+                    }
+                ]
+            }]
+        }]
+    })
+    .to_string();
+
+    let runner = FixtureRunner::default();
+    reply(&runner, &["do", "-e", AGENT_SCRIPT, "--json"], Ok(&payload));
+    let rex = RexCli::with_runner(None, Some(HERE.into()), runner.clone());
+    let snap = rex.agent_snapshot().unwrap();
+    assert_eq!(snap.sessions.len(), 1);
+    let win = &snap.sessions[0].windows[0];
+    assert_eq!(win.layers.len(), 2);
+    assert!(!win.layers[0].is_minimized());
+    assert!(win.layers[1].is_floating());
+    assert!(win.layers[1].is_minimized());
+
+    // First block has process & OSC 7501 status; vanished block has neither.
+    let pi = &win.layers[0].blocks[0];
+    assert_eq!(
+        pi.process
+            .as_ref()
+            .unwrap()
+            .foreground
+            .as_ref()
+            .unwrap()
+            .script
+            .as_deref(),
+        Some("/opt/bin/pi")
+    );
+    assert_eq!(
+        pi.program_status.as_ref().unwrap().records[0].state,
+        "working"
+    );
+    let vanished = &win.layers[0].blocks[1];
+    assert!(vanished.process.is_none());
+    assert!(vanished.program_status.is_none());
+
+    // Empty Lua `{}` tables deserialize as empty Vecs.
+    let claude = &win.layers[1].blocks[0];
+    assert!(claude.process.as_ref().unwrap().ancestors.is_empty());
+    assert!(claude.program_status.as_ref().unwrap().records.is_empty());
+}
+
+#[test]
+fn jump_to_block_unminimizes_focuses_and_selects_without_exiting() {
+    let runner = FixtureRunner::default();
+    api(
+        &runner,
+        Some(WORK),
+        "session.set_layer_state",
+        json!({"layer_id": "layer:float-1", "state": "normal", "focus": true}),
+        Ok("{}"),
+    );
+    api(
+        &runner,
+        Some(WORK),
+        "session.focus_block",
+        json!({"block_id": "block:claude"}),
+        Ok("{}"),
+    );
+    reply(
+        &runner,
+        &["client", "ls", "--json"],
+        Ok(include_str!("fixtures/client_ls.json")),
+    );
+    let session_arg = format!("session_id={WORK}");
+    let window_arg = format!("window_id={WINDOW}");
+    reply(
+        &runner,
+        &[
+            "-C",
+            APP,
+            "do",
+            "session.select",
+            &session_arg,
+            &window_arg,
+            "--json",
+        ],
+        Ok(include_str!("fixtures/select_success.json")),
+    );
+
+    let rex = RexCli::with_runner(None, None, runner.clone());
+    let hint = rex
+        .jump_to_block(WORK, "work", WINDOW, "block:claude", Some("layer:float-1"))
+        .unwrap();
+    assert!(hint.is_none(), "expected no warning, got {hint:?}");
+}
+
+#[test]
+fn jump_to_block_returns_nonfatal_hint_for_ambiguous_app_and_remote_control() {
+    // 1) Ambiguous app clients
+    let runner = FixtureRunner::default();
+    api(
+        &runner,
+        Some(WORK),
+        "session.focus_block",
+        json!({"block_id": HERE}),
+        Ok("{}"),
+    );
+    reply(&runner, &["client", "ls", "--json"], Ok(TWO_APPS));
+    let rex = RexCli::with_runner(None, None, runner);
+    let hint = rex
+        .jump_to_block(WORK, "work", WINDOW, HERE, None)
+        .unwrap()
+        .expect("ambiguous app should return a non-fatal hint");
+    assert!(hint.contains("REX_CLIENT"), "{hint}");
+
+    let hint = jump_selection_error("remote control is disabled");
+    assert!(hint.contains("enable Remote Control"), "{hint}");
+}
+
+#[test]
+fn jump_selection_errors_do_not_assume_remote_control_is_disabled() {
+    let hint = jump_selection_error("RexShared.Workspace.SessionNotFoundOnServerError error 1.");
+    assert!(hint.contains("Pane focused; tab switch failed"), "{hint}");
+    assert!(hint.contains("couldn't find \"work\""), "{hint}");
+    assert!(!hint.contains("Remote Control"), "{hint}");
+
+    let hint = jump_selection_error("connection lost");
+    assert!(hint.contains("connection lost"), "{hint}");
+    assert!(!hint.contains("Remote Control"), "{hint}");
+}
+
+fn jump_selection_error(error: &'static str) -> String {
+    let runner = FixtureRunner::default();
+    api(
+        &runner,
+        Some(WORK),
+        "session.focus_block",
+        json!({"block_id": HERE}),
+        Ok("{}"),
+    );
+    reply(
+        &runner,
+        &["client", "ls", "--json"],
+        Ok(include_str!("fixtures/client_ls.json")),
+    );
+    let session_arg = format!("session_id={WORK}");
+    let window_arg = format!("window_id={WINDOW}");
+    reply(
+        &runner,
+        &[
+            "-C",
+            APP,
+            "do",
+            "session.select",
+            &session_arg,
+            &window_arg,
+            "--json",
+        ],
+        Err(error),
+    );
+    RexCli::with_runner(None, None, runner)
+        .jump_to_block(WORK, "work", WINDOW, HERE, None)
+        .unwrap()
+        .expect("selection errors should return a non-fatal hint")
 }

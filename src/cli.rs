@@ -25,6 +25,8 @@ pub enum Command {
         #[command(subcommand)]
         action: FloatAction,
     },
+    /// Open the persistent Rex coding-agent dashboard TUI.
+    AgentDashboard,
 }
 
 /// Window-wide floating pane operations.
@@ -62,5 +64,16 @@ impl PickerArgs {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_agent_dashboard_subcommand() {
+        let cli = Cli::try_parse_from(["pane-mux", "agent-dashboard"]).unwrap();
+        assert!(matches!(cli.command, Command::AgentDashboard));
     }
 }

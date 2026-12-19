@@ -1,0 +1,16 @@
+---
+source: src/dashboard/ui/agents.rs
+expression: out
+---
+ ◈ pane-mux    Agents 2   Usage
+ ╭ work · dev ─────────────────────────────────────────────────── 2 agents  ▸ ╮
+ │   [pi]      [cl]                                                           │
+ │    !!        ..                                                            │
+ │    Pi      Claude                                                          │
+ │                                                                            │
+ │ ● 1 blocked   ● 1 working                                                  │
+ ╰────────────────────────────────────────────────────────────────────────────╯
+
+
+
+ ↵ Open   q Quit   Tab Usage   j/k Move   e/c Expand/collapse

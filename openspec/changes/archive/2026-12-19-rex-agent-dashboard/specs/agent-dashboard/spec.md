@@ -1,0 +1,110 @@
+# Spec Delta
+
+## Purpose
+
+Defines the persistent `pane-mux agent-dashboard` Rex TUI, including its two-tab navigation, `(session, tab)` grouped cards, responsive expanded inline agent details and log box, animated bot sprites, keyboard and click-based mouse navigation, and non-closing Rex pane jumping.
+
+## ADDED Requirements
+
+### Requirement: Persistent two-tab dashboard
+`pane-mux agent-dashboard` SHALL open a persistent alternate-screen TUI with two tabs—`Agents` and `Usage`—switchable with `Tab` and `Shift+Tab` or by clicking the tab headers. Jumping to an agent pane SHALL NOT close the dashboard; only explicit quit (`q` at top level or `Ctrl+c`) SHALL exit.
+
+#### Scenario: Switching between tabs
+- **WHEN** the user presses `Tab` or `Shift+Tab`, or clicks the `Usage` tab header
+- **THEN** the dashboard switches between the Agents tab and the Provider Usage tab while preserving group expansion and cursor state
+
+#### Scenario: Dashboard stays open after jump
+- **WHEN** the user activates an agent to jump to its Rex pane
+- **THEN** Rex switches to the target pane and `pane-mux agent-dashboard` remains running
+
+### Requirement: Dashboard hierarchy
+The dashboard SHALL highlight the active tab and focus, show global state counts when space permits, and fit contextual shortcuts without partial labels.
+
+#### Scenario: Inside a group
+- **WHEN** focus moves to an agent
+- **THEN** the footer prioritizes jump and back actions instead of group commands
+
+### Requirement: Session and tab grouping in rounded cards
+On the Agents tab, pane-mux SHALL group all discovered agents by `(session, tab)` and render each group in a rounded card titled `<session-name> · <tab-name>`. Groups SHALL be ordered by highest urgency among their agents (`blocked` > `error` > `working` > `done` > `idle`), breaking ties by Rex session and tab order.
+
+#### Scenario: Collapsed group card display
+- **WHEN** a `(session, tab)` group is collapsed
+- **THEN** its rounded card displays the agents' animated sprites in a horizontal row with labels when space permits, a right-aligned chevron indicator, and a status count summary line (such as `1 blocked • 2 working • 1 done`)
+
+#### Scenario: Empty dashboard state
+- **WHEN** no supported agents are running on the connected Rex host
+- **THEN** the Agents tab displays an empty-state placeholder and continues polling for new agents
+
+### Requirement: Responsive expanded group with inline agent details
+When a group is expanded, its rounded card SHALL display a vertical list of its agents alongside an inline inspector separated by one rule contained within the same group card. On wide terminals (`>= 80` columns) the agent list and inspector SHALL appear side-by-side; on narrow terminals (`< 80` columns) the inspector SHALL stack below the agent list.
+
+#### Scenario: Wide terminal expanded group
+- **WHEN** a group is expanded in a terminal at least 80 columns wide
+- **THEN** the group card shows the vertical agent list on the left and the inspector on the right inside the group border
+
+#### Scenario: Narrow terminal expanded group
+- **WHEN** a group is expanded in a terminal narrower than 80 columns
+- **THEN** the group card shows the vertical agent list at the top and the inspector directly below it inside the group border
+
+### Requirement: Agent details telemetry and log box
+The inline inspector for the focused agent SHALL display the pane name, the model name with a 6-segment thinking level meter (`▮`/`▯`, levels `off` through `max` with cool-to-warm severity colors), an 8-segment context bar (`▰`/`▱`, green at `<= 20%`, yellow at `> 20%`, red at `> 50%`, dim empty segments) with percentage, and the agent's structured Log Box.
+
+#### Scenario: Context bar color thresholds
+- **WHEN** the focused agent has context utilization of 14%, 35%, and 65%
+- **THEN** the filled `▰` segments render in green, yellow, and red respectively while empty `▱` segments render dim
+
+#### Scenario: Thinking level meter formatting
+- **WHEN** the focused agent has thinking level `medium`
+- **THEN** the inspector renders 3 filled `▮` segments in the `medium` color and 3 dim `▯` segments followed by `medium`
+
+### Requirement: Animated agent character sprites
+Each agent SHALL be rendered as a `4x2` cell animated character sprite corresponding to its harness (`pi`, `claude`, `codex`, `antigravity`) and resolved state (`idle`, `working`, `blocked`, `error`, `done`), using embedded GIF assets rendered via Kitty Graphics Protocol animation and Unicode placeholders. Each harness/state entry SHALL draw a random GIF, stable until the eligible pool changes.
+
+#### Scenario: Semantic preferences change
+- **WHEN** the blocked reason changes or idle time reaches five minutes
+- **THEN** prefer matching blocked sprites or sleep/lying-down sprites respectively, when available
+
+#### Scenario: Returning to a previous state
+- **WHEN** an agent moves from working to idle and back to working
+- **THEN** the dashboard draws a fresh working variant for its harness, which may repeat the previous choice
+
+#### Scenario: Sprite changes when agent state changes
+- **WHEN** a `pi` agent transitions from `working` to `done`
+- **THEN** its rendered sprite updates from a `pi/working` animation to a `pi/done` animation without flickering between refreshes while in the same state
+
+### Requirement: Keyboard navigation and group focus
+On the Agents tab, pane-mux SHALL support `j`/`k` to move between groups (or between agents when inside a group), `Ctrl+u`/`Ctrl+d` for half-page scrolling, `e` to expand and `c` to collapse the focused group, `Enter` on a group to expand (if collapsed) and enter it, `Esc`/`q` inside a group to leave back to group level without auto-collapsing, and `Enter` on an agent inside a group to jump to its Rex pane.
+
+#### Scenario: Entering and leaving a group preserves expansion
+- **WHEN** the user presses `Enter` on a collapsed group and then presses `Esc`
+- **THEN** the group expands when entered, focus returns to the group level on `Esc`, and the group remains expanded
+
+#### Scenario: Quitting from top level vs inside a group
+- **WHEN** the user presses `q` while inside a group versus at the top group level
+- **THEN** pressing `q` inside a group exits to group level without quitting, and pressing `q` at the top group level exits the dashboard with code 0
+
+### Requirement: Click-to-focus and second-click-to-jump mouse controls
+The dashboard SHALL enable mouse click handling without hover-triggered selection changes. Clicking a group chevron SHALL toggle expand/collapse; clicking an unfocused group or agent SHALL move the cursor to it (and clicking a sprite inside a collapsed group SHALL expand the group and focus that agent); clicking an already-focused agent SHALL jump to its Rex pane.
+
+#### Scenario: Two-click agent jump
+- **WHEN** the user clicks an unfocused agent row in an expanded group and then clicks the same agent row again
+- **THEN** the first click moves the cursor to that agent and displays its details, and the second click jumps to that agent's Rex pane
+
+#### Scenario: Mouse movement does not change selection
+- **WHEN** the user moves the mouse pointer across agents without clicking
+- **THEN** the focused agent and Agent Details box do not change
+
+### Requirement: Non-closing Rex pane jump
+Jumping to an agent SHALL unminimize its layer if minimized, focus the target block in Rex, and instruct the resolved Rex app client to select the target session and window via `session.select` without closing the dashboard. If Remote Control is unavailable or app selection is ambiguous, pane-mux SHALL still focus the block and show a non-fatal inline status notification.
+
+#### Scenario: Jump to agent in minimized floating pane
+- **WHEN** the user jumps to an agent running in a minimized floating block in another session
+- **THEN** pane-mux restores the floating layer, focuses the block, switches the Rex app to that session and tab, and keeps the dashboard open
+
+#### Scenario: Jump from Rex Quick Terminal
+- **WHEN** the dashboard runs inside Rex's Quick Terminal and the user jumps to an agent
+- **THEN** `session.select` updates the Rex app's main workspace view to the target session and tab while the dashboard remains open in the Quick Terminal
+
+#### Scenario: Remote Control unavailable or ambiguous app
+- **WHEN** Rex refuses `session.select` because Remote Control is off or multiple Rex apps are ambiguous
+- **THEN** pane-mux still focuses the target block in its session, displays a non-fatal hint in the dashboard footer, and keeps the dashboard open

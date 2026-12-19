@@ -165,6 +165,18 @@ fn float_help_lists_actions() {
 }
 
 #[test]
+fn agent_dashboard_is_rex_only_even_without_tmux_available() {
+    let dir = TempDir::new();
+    let output = run(dir
+        .command()
+        .env("PANE_MUX_BACKEND", "tmux")
+        .env("PATH", &dir.0)
+        .arg("agent-dashboard"));
+    let stderr = assert_error(&output);
+    assert!(stderr.contains("`agent-dashboard` is Rex-only"), "{stderr}");
+}
+
+#[test]
 fn help_lists_all_commands() {
     let dir = TempDir::new();
     let output = run(dir.command().arg("--help"));
@@ -173,4 +185,5 @@ fn help_lists_all_commands() {
     assert!(stdout.contains("picker"));
     assert!(stdout.contains("switch-session"));
     assert!(stdout.contains("move-pane"));
+    assert!(stdout.contains("agent-dashboard"));
 }
