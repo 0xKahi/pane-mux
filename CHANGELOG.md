@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/0xKahi/pane-mux/compare/v0.5.0...v0.5.1) - 2026-12-24
+
+### Fixed
+
+- *(rex)* switch the main window when jumping from the Quick Terminal ([#26](https://github.com/0xKahi/pane-mux/pull/26))
+
 ## [0.5.0](https://github.com/0xKahi/pane-mux/compare/v0.4.6...v0.5.0) - 2026-12-19
 
 ### Added
