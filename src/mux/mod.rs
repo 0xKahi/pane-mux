@@ -69,14 +69,14 @@ pub fn detect(env: &EnvSnapshot) -> Result<BackendKind> {
 
 pub enum Backend {
     Tmux(TmuxCli),
-    Rex(RexCli),
+    Rex(Box<RexCli>),
 }
 
 impl Backend {
     pub fn as_mux(&self) -> &dyn Mux {
         match self {
             Self::Tmux(client) => client,
-            Self::Rex(client) => client,
+            Self::Rex(client) => client.as_ref(),
         }
     }
 
@@ -107,7 +107,7 @@ pub fn open_with_env(env: &EnvSnapshot) -> Result<Backend> {
         BackendKind::Rex => {
             let client = RexCli::new(env.rex_server.clone(), env.rex_block.clone());
             client.check_api_revision()?;
-            Ok(Backend::Rex(client))
+            Ok(Backend::Rex(Box::new(client)))
         }
     }
 }

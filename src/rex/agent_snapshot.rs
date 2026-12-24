@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::snapshot::list;
 
-pub(super) const AGENT_SCRIPT: &str = include_str!("agent_snapshot.lua");
+pub(crate) const AGENT_SCRIPT: &str = include_str!("agent_snapshot.lua");
 
 /// Full host-wide Rex snapshot including process ancestry and OSC 7501 status records.
 #[derive(Debug, Clone, Default, Deserialize)]

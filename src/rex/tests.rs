@@ -2073,10 +2073,11 @@ fn jump_to_block_unminimizes_focuses_and_selects_without_exiting() {
     );
 
     let rex = RexCli::with_runner(None, None, runner.clone());
-    let hint = rex
+    let jump = rex
         .jump_to_block(WORK, "work", WINDOW, "block:claude", Some("layer:float-1"))
         .unwrap();
-    assert!(hint.is_none(), "expected no warning, got {hint:?}");
+    assert!(jump.hint.is_none(), "expected no warning, got {jump:?}");
+    assert!(!jump.toggled_quick_terminal);
 }
 
 #[test]
@@ -2095,6 +2096,7 @@ fn jump_to_block_returns_nonfatal_hint_for_ambiguous_app_and_remote_control() {
     let hint = rex
         .jump_to_block(WORK, "work", WINDOW, HERE, None)
         .unwrap()
+        .hint
         .expect("ambiguous app should return a non-fatal hint");
     assert!(hint.contains("REX_CLIENT"), "{hint}");
 
@@ -2146,5 +2148,227 @@ fn jump_selection_error(error: &'static str) -> String {
     RexCli::with_runner(None, None, runner)
         .jump_to_block(WORK, "work", WINDOW, HERE, None)
         .unwrap()
+        .hint
         .expect("selection errors should return a non-fatal hint")
+}
+
+const QUICK: &str = "session:quick";
+const DASHBOARD: &str = "block:dashboard";
+const TOGGLE: &[&str] = &["-C", APP, "do", "client.quick_terminal.toggle", "--json"];
+
+/// Queue an agent snapshot with the dashboard's block in `session`, or with no block.
+fn dashboard_snapshot(r: &FixtureRunner, session: Option<(&str, &str)>) {
+    let sessions: Vec<_> = session
+        .iter()
+        .map(|(id, label)| {
+            json!({
+                "session_id": id,
+                "label": label,
+                "windows": [{
+                    "window_id": "window:dashboard",
+                    "layers": [{"kind": "tiled", "blocks": [{"block_id": DASHBOARD}]}],
+                }],
+            })
+        })
+        .collect();
+    reply(
+        r,
+        &["do", "-e", AGENT_SCRIPT, "--json"],
+        Ok(&snapshot(&sessions)),
+    );
+}
+
+/// A dashboard running in `session`, with replies queued for one focused target.
+fn dashboard_in(session: (&str, &str), target: &str) -> (RexCli, FixtureRunner) {
+    let runner = FixtureRunner::default();
+    dashboard_snapshot(&runner, Some(session));
+    api(
+        &runner,
+        Some(target),
+        "session.focus_block",
+        json!({"block_id": HERE}),
+        Ok("{}"),
+    );
+    let rex = RexCli::with_runner(None, Some(DASHBOARD.into()), runner.clone());
+    rex.agent_snapshot().unwrap();
+    (rex, runner)
+}
+
+fn select_reply(r: &FixtureRunner, session: &str, result: Result<&str, &str>) {
+    let session = format!("session_id={session}");
+    let window = format!("window_id={WINDOW}");
+    reply(
+        r,
+        &[
+            "-C",
+            APP,
+            "do",
+            "session.select",
+            &session,
+            &window,
+            "--json",
+        ],
+        result,
+    );
+}
+
+/// Names of the calls made after the dashboard's snapshot, in order.
+fn jump_calls(r: &FixtureRunner) -> Vec<String> {
+    r.calls()[1..]
+        .iter()
+        .map(|call| {
+            let args: Vec<_> = call.args[3..].iter().map(String::as_str).collect();
+            match args[..] {
+                ["api", "call", "-s", _, method, ..] => method,
+                ["-C", APP, "do", action, ..] => action,
+                ["client", "ls", ..] => "client ls",
+                ["app"] => "app",
+                _ => panic!("unexpected call {args:?}"),
+            }
+            .to_owned()
+        })
+        .collect()
+}
+
+const FOCUS: &str = "session.focus_block";
+const HIDE: &str = "client.quick_terminal.toggle";
+const SHOW: &str = HIDE;
+const SELECT: &str = "session.select";
+
+#[test]
+fn quick_terminal_jump_resolves_app_then_hides_then_selects() {
+    let (rex, runner) = dashboard_in((QUICK, "quick-terminal"), WORK);
+    reply(
+        &runner,
+        &["client", "ls", "--json"],
+        Ok(include_str!("fixtures/client_ls.json")),
+    );
+    reply(&runner, TOGGLE, Ok("null"));
+    select_reply(&runner, WORK, Ok("null"));
+
+    let jump = rex.jump_to_block(WORK, "work", WINDOW, HERE, None).unwrap();
+    assert!(jump.hint.is_none(), "{jump:?}");
+    assert!(jump.toggled_quick_terminal);
+    assert_eq!(jump_calls(&runner), [FOCUS, "client ls", HIDE, SELECT]);
+}
+
+#[test]
+fn jump_leaves_quick_terminal_alone_from_other_sessions_and_within_it() {
+    for (own, target) in [
+        ((SIDECAR, "sidecar"), WORK),
+        ((QUICK, "quick-terminal"), QUICK),
+    ] {
+        let (rex, runner) = dashboard_in(own, target);
+        let rex = rex.with_app_client(APP.into());
+        select_reply(&runner, target, Ok("null"));
+        let jump = rex
+            .jump_to_block(target, "target", WINDOW, HERE, None)
+            .unwrap();
+        assert!(jump.hint.is_none(), "{jump:?}");
+        assert!(!jump.toggled_quick_terminal);
+        assert_eq!(jump_calls(&runner), [FOCUS, SELECT]);
+    }
+}
+
+#[test]
+fn jump_does_not_toggle_once_the_dashboard_block_disappears() {
+    let (rex, runner) = dashboard_in((QUICK, "quick-terminal"), WORK);
+    let rex = rex.with_app_client(APP.into());
+    dashboard_snapshot(&runner, None);
+    rex.agent_snapshot().unwrap();
+    select_reply(&runner, WORK, Ok("null"));
+    let jump = rex.jump_to_block(WORK, "work", WINDOW, HERE, None).unwrap();
+    assert!(!jump.toggled_quick_terminal);
+}
+
+#[test]
+fn quick_terminal_stays_visible_without_a_single_app() {
+    for (clients, expected) in [
+        (TWO_APPS, "REX_CLIENT"),
+        (r#"{"clients":[]}"#, "no connected Rex app client"),
+    ] {
+        let (rex, runner) = dashboard_in((QUICK, "quick-terminal"), WORK);
+        reply(&runner, &["client", "ls", "--json"], Ok(clients));
+        let jump = rex.jump_to_block(WORK, "work", WINDOW, HERE, None).unwrap();
+        let hint = jump.hint.unwrap();
+        assert!(hint.contains(expected), "{hint}");
+        assert!(!jump.toggled_quick_terminal);
+        assert_eq!(jump_calls(&runner), [FOCUS, "client ls"]);
+    }
+}
+
+#[test]
+fn refused_hide_skips_select() {
+    let (rex, runner) = dashboard_in((QUICK, "quick-terminal"), WORK);
+    let rex = rex.with_app_client(APP.into());
+    reply(&runner, TOGGLE, Err("action refused"));
+    let jump = rex.jump_to_block(WORK, "work", WINDOW, HERE, None).unwrap();
+    assert_eq!(
+        jump.hint.unwrap(),
+        "Pane focused; tab switch failed for \"work\": could not hide the Quick Terminal: action refused"
+    );
+    // The toggle may have run anyway, so queued jumps must still be dropped.
+    assert!(jump.toggled_quick_terminal);
+    assert_eq!(jump_calls(&runner), [FOCUS, HIDE]);
+}
+
+#[test]
+fn failed_select_shows_the_quick_terminal_again() {
+    for (show, expected) in [
+        (
+            Ok("null"),
+            "Pane focused; tab switch failed for \"work\": connection lost",
+        ),
+        (
+            Err("toggle refused"),
+            "Pane focused; tab switch failed for \"work\": connection lost; could not show the Quick Terminal again: toggle refused",
+        ),
+    ] {
+        let (rex, runner) = dashboard_in((QUICK, "quick-terminal"), WORK);
+        let rex = rex
+            .with_app_client(APP.into())
+            .with_app_path(&std::env::temp_dir());
+        reply(&runner, TOGGLE, Ok("null"));
+        select_reply(&runner, WORK, Err("connection lost"));
+        reply(&runner, TOGGLE, show);
+        let jump = rex.jump_to_block(WORK, "work", WINDOW, HERE, None).unwrap();
+        assert_eq!(jump.hint.unwrap(), expected);
+        assert!(jump.toggled_quick_terminal);
+        assert_eq!(jump_calls(&runner), [FOCUS, HIDE, SELECT, SHOW]);
+    }
+}
+
+#[test]
+fn quick_terminal_jump_opens_the_app_only_where_it_is_installed() {
+    let installed = std::env::temp_dir();
+    let missing = installed.join("pane-mux-no-such-app");
+    for (path, app, expected) in [
+        (&installed, Ok(""), &[FOCUS, HIDE, SELECT, "app"][..]),
+        (
+            &installed,
+            Err("launch failed"),
+            &[FOCUS, HIDE, SELECT, "app"],
+        ),
+        (&missing, Ok(""), &[FOCUS, HIDE, SELECT]),
+    ] {
+        let (rex, runner) = dashboard_in((QUICK, "quick-terminal"), WORK);
+        let rex = rex.with_app_client(APP.into()).with_app_path(path);
+        reply(&runner, TOGGLE, Ok("null"));
+        select_reply(&runner, WORK, Ok("null"));
+        reply(&runner, &["app"], app);
+        let jump = rex.jump_to_block(WORK, "work", WINDOW, HERE, None).unwrap();
+        assert!(jump.hint.is_none(), "{jump:?}");
+        assert_eq!(jump_calls(&runner), expected);
+    }
+}
+
+#[test]
+fn normal_jump_never_opens_the_app() {
+    let (rex, runner) = dashboard_in((SIDECAR, "sidecar"), WORK);
+    let rex = rex
+        .with_app_client(APP.into())
+        .with_app_path(&std::env::temp_dir());
+    select_reply(&runner, WORK, Ok("null"));
+    rex.jump_to_block(WORK, "work", WINDOW, HERE, None).unwrap();
+    assert_eq!(jump_calls(&runner), [FOCUS, SELECT]);
 }

@@ -1,7 +1,7 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::ErrorKind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -70,6 +70,8 @@ pub(super) fn agent_poll_interval_for(endpoint: Option<&str>, last: Option<Durat
 
 const MIN_API_REVISION: u32 = 18;
 const CAPTURE_BUDGET: u32 = 131_072;
+/// Label Rex gives the session behind its Quick Terminal.
+const QUICK_TERMINAL_SESSION: &str = "quick-terminal";
 
 #[derive(Clone, Copy)]
 enum RexFeature {
@@ -94,6 +96,16 @@ pub struct WorkerConfig {
     pub endpoint: Option<String>,
 }
 
+/// Outcome of a dashboard jump whose target block was focused.
+#[derive(Debug)]
+pub struct Jump {
+    /// Non-fatal problem to show the user.
+    pub hint: Option<String>,
+    /// Whether the jump tried to toggle the Quick Terminal. Running another jump
+    /// queued behind it could show the Quick Terminal again.
+    pub toggled_quick_terminal: bool,
+}
+
 #[derive(Default)]
 struct SnapshotCache {
     last_duration: Option<Duration>,
@@ -111,9 +123,11 @@ pub struct RexCli {
     history_cache: RefCell<Box<history::Cache>>,
     endpoint: RefCell<Option<String>>,
     snapshot_cache: RefCell<Box<SnapshotCache>>,
-    // Boxed to keep `Backend::Rex` small enough for clippy::large_enum_variant.
     last_current: RefCell<Option<Box<Current>>>,
     self_owner: RefCell<Option<String>>,
+    in_quick_terminal: Cell<bool>,
+    /// Rex app that `rex app` opens, from `REX_APP`.
+    app_path: Option<PathBuf>,
 }
 
 impl RexCli {
@@ -123,6 +137,7 @@ impl RexCli {
             .ok()
             .filter(|id| !id.trim().is_empty());
         client.history_path = history::default_path();
+        client.app_path = std::env::var_os("REX_APP").map(PathBuf::from);
         client
     }
 
@@ -142,6 +157,8 @@ impl RexCli {
             snapshot_cache: RefCell::default(),
             last_current: RefCell::default(),
             self_owner: RefCell::default(),
+            in_quick_terminal: Cell::default(),
+            app_path: None,
         }
     }
 
@@ -220,6 +237,12 @@ impl RexCli {
         self
     }
 
+    #[cfg(test)]
+    pub fn with_app_path(mut self, path: &Path) -> Self {
+        self.app_path = Some(path.into());
+        self
+    }
+
     /// Extract Send-safe connection settings so a worker thread can build its own `RexCli`.
     pub fn worker_config(&self) -> WorkerConfig {
         WorkerConfig {
@@ -248,12 +271,15 @@ impl RexCli {
         );
         self.snapshot_cache.borrow_mut().last_duration = Some(started.elapsed());
         let snapshot = snapshot?;
+        self.in_quick_terminal.set(false);
         if let Some(self_block) = self.block.as_deref() {
             for session in &snapshot.sessions {
                 for window in &session.windows {
                     for layer in &window.layers {
                         if let Some(found) = layer.blocks.iter().find(|b| b.block_id == self_block)
                         {
+                            self.in_quick_terminal
+                                .set(session.label == QUICK_TERMINAL_SESSION);
                             self.self_owner.replace(found.owner.clone());
                             self.last_current.replace(Some(Box::new(Current {
                                 session_id: session.session_id.clone(),
@@ -282,7 +308,7 @@ impl RexCli {
     /// Unminimize a floating layer if needed, focus the target block, and ask the resolved
     /// Rex app client to select its session and window without exiting.
     ///
-    /// Returns `Ok(Some(warning))` when `session.select` fails (e.g. Remote Control disabled
+    /// The returned hint is set when `session.select` fails (e.g. Remote Control disabled
     /// or multiple ambiguous Rex app clients) after focusing the block.
     pub fn jump_to_block(
         &self,
@@ -291,7 +317,7 @@ impl RexCli {
         window_id: &str,
         block_id: &str,
         minimized_layer_id: Option<&str>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Jump> {
         let mut warnings = Vec::new();
         if let Some(layer_id) = minimized_layer_id
             && let Err(err) = self.mutate(
@@ -312,7 +338,16 @@ impl RexCli {
             .borrow()
             .as_deref()
             .map(|c| c.session_id.clone());
-        if let Err(err) = self.select_app(left.as_deref(), session_id, Some(window_id)) {
+        let mut toggled_quick_terminal = false;
+        let shown = self.app_client_id(left.as_deref()).and_then(|app| {
+            if self.in_quick_terminal.get() && left.as_deref() != Some(session_id) {
+                toggled_quick_terminal = true;
+                self.select_from_quick_terminal(&app, session_id, window_id)
+            } else {
+                self.select_session(&app, session_id, Some(window_id))
+            }
+        });
+        if let Err(err) = shown {
             let msg = if let Some(ambiguous) = err.downcast_ref::<AmbiguousApp>() {
                 format!(
                     "Pane focused; tab switch failed: {ambiguous}. Set REX_CLIENT to choose one."
@@ -338,7 +373,40 @@ impl RexCli {
             };
             warnings.push(msg);
         }
-        Ok((!warnings.is_empty()).then(|| warnings.join(" | ")))
+        Ok(Jump {
+            hint: (!warnings.is_empty()).then(|| warnings.join(" | ")),
+            toggled_quick_terminal,
+        })
+    }
+
+    /// Rex accepts `session.select` while the Quick Terminal is active but leaves the main
+    /// window unchanged, so hide the Quick Terminal first. Rex offers only a toggle.
+    fn select_from_quick_terminal(&self, app: &str, session: &str, window: &str) -> Result<()> {
+        self.toggle_quick_terminal(app)
+            .context("could not hide the Quick Terminal")?;
+        if let Err(err) = self.select_session(app, session, Some(window)) {
+            // Show the dashboard again so the user can read the failure.
+            return Err(match self.toggle_quick_terminal(app) {
+                Ok(()) => err,
+                Err(toggle) => {
+                    anyhow::anyhow!("{err:#}; could not show the Quick Terminal again: {toggle:#}")
+                }
+            });
+        }
+        // `rex app` acts on this machine, which has no Rex app if the session is remote.
+        if self.app_path.as_deref().is_some_and(Path::exists) {
+            // Best effort: the main window has already switched.
+            let _ = self.run(&["app"], UNSCOPED);
+        }
+        Ok(())
+    }
+
+    fn toggle_quick_terminal(&self, app: &str) -> Result<()> {
+        self.run(
+            &["-C", app, "do", "client.quick_terminal.toggle", "--json"],
+            UNSCOPED,
+        )
+        .map(|_| ())
     }
 
     fn api<T: DeserializeOwned>(
@@ -495,9 +563,12 @@ impl RexCli {
     }
 
     fn select_app(&self, left: Option<&str>, session: &str, window: Option<&str>) -> Result<()> {
-        let id = self.app_client_id(left)?;
+        self.select_session(&self.app_client_id(left)?, session, window)
+    }
+
+    fn select_session(&self, app: &str, session: &str, window: Option<&str>) -> Result<()> {
         let session_arg = format!("session_id={session}");
-        let mut argv = vec!["-C", &id, "do", "session.select", &session_arg];
+        let mut argv = vec!["-C", app, "do", "session.select", &session_arg];
         let window_arg = window.map(|w| format!("window_id={w}"));
         if let Some(w) = &window_arg {
             argv.push(w);
