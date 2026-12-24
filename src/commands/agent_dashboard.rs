@@ -108,14 +108,29 @@ fn agent_poller_loop(rex: RexCli, cmd_rx: Receiver<PollCmd>, tx: Sender<WorkerEv
             }
             match cmd_rx.recv_timeout(remaining) {
                 Ok(PollCmd::Jump(req)) => {
-                    let status = perform_jump(&rex, &req);
+                    let (status, toggled_quick_terminal) = perform_jump(&rex, &req);
                     if tx.send(WorkerEvent::Status(status)).is_err() {
+                        return;
+                    }
+                    if toggled_quick_terminal && !drop_queued_jumps(&cmd_rx) {
                         return;
                     }
                 }
                 Ok(PollCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
             }
+        }
+    }
+}
+
+/// Discard jumps queued by repeated presses, which would toggle the Quick Terminal back.
+/// Returns `false` if the poller should stop.
+fn drop_queued_jumps(cmd_rx: &Receiver<PollCmd>) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(PollCmd::Jump(_)) => {}
+            Ok(PollCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return false,
+            Err(mpsc::TryRecvError::Empty) => return true,
         }
     }
 }
@@ -249,7 +264,8 @@ fn upload_visible_sprites(
     Ok(())
 }
 
-fn perform_jump(rex: &RexCli, req: &JumpRequest) -> String {
+/// Returns the status to show and whether the jump toggled the Quick Terminal.
+fn perform_jump(rex: &RexCli, req: &JumpRequest) -> (String, bool) {
     match rex.jump_to_block(
         &req.session_id,
         &req.session_label,
@@ -257,12 +273,16 @@ fn perform_jump(rex: &RexCli, req: &JumpRequest) -> String {
         &req.block_id,
         req.minimized_layer_id.as_deref(),
     ) {
-        Ok(Some(hint)) => hint,
-        Ok(None) => format!(
-            "Pane focused; tab switch requested for {}",
-            req.session_label
+        Ok(jump) => (
+            jump.hint.unwrap_or_else(|| {
+                format!(
+                    "Pane focused; tab switch requested for {}",
+                    req.session_label
+                )
+            }),
+            jump.toggled_quick_terminal,
         ),
-        Err(err) => format!("Jump failed: {err:#}"),
+        Err(err) => (format!("Jump failed: {err:#}"), false),
     }
 }
 
@@ -273,7 +293,7 @@ mod tests {
     use super::*;
     use crate::{
         dashboard::types::{AgentState, Harness},
-        rex::{FixtureRunner, RunnerError},
+        rex::{AGENT_SCRIPT, FixtureRunner, RunnerError},
     };
 
     fn reply(runner: &FixtureRunner, args: &[&str], result: Result<&str, &str>) {
@@ -410,7 +430,103 @@ mod tests {
             block_id: "block:1".into(),
             minimized_layer_id: None,
         };
-        let status = perform_jump(&rex, &req);
+        let (status, toggled) = perform_jump(&rex, &req);
         assert!(status.contains("no connected Rex app client"), "{status}");
+        assert!(!toggled);
+    }
+
+    /// Run the poller in a session labelled `own_label` with two queued jumps and a shutdown.
+    /// Returns the actions it sent to the Rex app.
+    fn app_actions_for_two_queued_jumps(own_label: &str) -> Vec<String> {
+        let runner = FixtureRunner::default();
+        let snapshot = json!({"sessions": [{
+            "session_id": "session:own",
+            "label": own_label,
+            "windows": [{
+                "window_id": "window:own",
+                "layers": [{"kind": "tiled", "blocks": [{"block_id": "block:own"}]}],
+            }],
+        }]})
+        .to_string();
+        // One snapshot only: polling again instead of shutting down would panic.
+        reply(
+            &runner,
+            &["do", "-e", AGENT_SCRIPT, "--json"],
+            Ok(&snapshot),
+        );
+        let params = json!({"block_id": "block:1"}).to_string();
+        for _ in 0..2 {
+            reply(
+                &runner,
+                &[
+                    "api",
+                    "call",
+                    "-s",
+                    "session:1",
+                    "session.focus_block",
+                    &params,
+                ],
+                Ok("{}"),
+            );
+            reply(
+                &runner,
+                &["-C", "app", "do", "client.quick_terminal.toggle", "--json"],
+                Ok("null"),
+            );
+            reply(
+                &runner,
+                &[
+                    "-C",
+                    "app",
+                    "do",
+                    "session.select",
+                    "session_id=session:1",
+                    "window_id=window:1",
+                    "--json",
+                ],
+                Ok("null"),
+            );
+        }
+        let rex = RexCli::with_runner(None, Some("block:own".into()), runner.clone())
+            .with_app_client("app".into());
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (event_tx, _event_rx) = mpsc::channel();
+        for _ in 0..2 {
+            cmd_tx
+                .send(PollCmd::Jump(JumpRequest {
+                    session_id: "session:1".into(),
+                    session_label: "work".into(),
+                    window_id: "window:1".into(),
+                    block_id: "block:1".into(),
+                    minimized_layer_id: None,
+                }))
+                .unwrap();
+        }
+        cmd_tx.send(PollCmd::Shutdown).unwrap();
+        agent_poller_loop(rex, cmd_rx, event_tx);
+
+        runner
+            .calls()
+            .into_iter()
+            .filter(|call| call.args[3] == "-C")
+            .map(|call| call.args[6].clone())
+            .collect()
+    }
+
+    #[test]
+    fn quick_terminal_jump_drops_queued_jumps_but_honors_shutdown() {
+        assert_eq!(
+            app_actions_for_two_queued_jumps("quick-terminal"),
+            ["client.quick_terminal.toggle", "session.select"]
+        );
+    }
+
+    #[test]
+    fn normal_jumps_are_not_dropped() {
+        assert_eq!(
+            app_actions_for_two_queued_jumps("work"),
+            ["session.select", "session.select"]
+        );
     }
 }

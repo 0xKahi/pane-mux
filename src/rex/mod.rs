@@ -13,8 +13,10 @@ pub use agent_snapshot::{
     AgentBlock, AgentLayer, AgentSession, AgentSnapshot, AgentWindow, ProcessInfo, ProgramStatus,
     ProgramStatusOwner, ProgramStatusRecord, TerminalProcess,
 };
-pub use client::{RexCli, WorkerConfig};
+pub use client::{Jump, RexCli, WorkerConfig};
 pub use runner::{ProcessRunner, Runner, RunnerError};
 
+#[cfg(test)]
+pub(crate) use agent_snapshot::AGENT_SCRIPT;
 #[cfg(test)]
 pub use runner::{FixtureCall, FixtureRunner};
