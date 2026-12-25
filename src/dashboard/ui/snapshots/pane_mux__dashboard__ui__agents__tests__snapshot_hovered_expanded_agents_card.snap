@@ -1,0 +1,20 @@
+---
+source: src/dashboard/ui/agents.rs
+expression: out
+---
+ ◈ pane-mux    Agents 3   Usage
+ ● 1 blocked   ● 1 done   ● 1 idle
+ ╭ › work · dev ───────────────────────────────────────────────────────────────── 2 agents  ▾ ╮
+ │ [pi] Pi · pi-pane              ● blocked │ Preview · pi-pane                               │
+ │  !!  Running tests                       │ claude-sonnet-4 ▮▮▮▯▯▯ medium                   │
+ │                                          │ Context   ▰▰▰▱▱▱▱▱  35%                         │
+ │ [cx] Codex · codex-pane           ● done │                                                 │
+ │  ok  Running tests                       │ Activity                                        │
+ │                                          │ 14:02  › Fix unit tests                         │
+ │                                          │        ▸ read 4 files                           │
+ │                                          │ 14:03  ~ src/main.rs ×2                         │
+ │                                          │                                                 │
+ │                                          │                                                 │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ↵ Enter   j/k Groups   q Quit   Tab Usage   e/c Expand/collapse

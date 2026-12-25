@@ -4,8 +4,8 @@ expression: out
 ---
  ◈ pane-mux    Agents 2   Usage
  ● 1 blocked   ● 1 done
- ╭ work · dev ─────────────────────────────────────────────────────────────────── 2 agents  ▾ ╮
- │▸[pi] Pi                        ● blocked │ pi-pane                                         │
+ ╭  AGENT  work · dev ─────────────────────────────────────────────────────────── 2 agents  ▾ ╮
+ │›[pi] Pi · pi-pane              ● blocked │ pi-pane                                         │
  │  !!  Running tests                       │ claude-sonnet-4 ▮▮▮▯▯▯ medium                   │
  │                                          │ Context   ▰▰▰▱▱▱▱▱  35%                         │
  │ [cx] Codex · codex-pane           ● done │                                                 │
@@ -17,4 +17,4 @@ expression: out
  │                                          │                                                 │
  ╰────────────────────────────────────────────────────────────────────────────────────────────╯
 
- ↵ Jump   Esc Back   Tab Usage   j/k Move
+ ↵ Jump   Esc Back   j/k Agents   Tab Usage

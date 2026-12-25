@@ -5,8 +5,8 @@ expression: out
  ◈ pane-mux    Agents 1   Usage
 
  ● 1 working
- ╭ work · dev ──────────────────────────────── 1 agent  ▾ ╮
- │▸[pi] Pi                                      ● working │
+ ╭  AGENT  work · dev ──────────────────────── 1 agent  ▾ ╮
+ │›[pi] Pi · pi-pane                            ● working │
  │  ..  Running tests                                     │
  │────────────────────────────────────────────────────────│
  │ pi-pane                                                │
@@ -19,4 +19,4 @@ expression: out
  │                                                        │
  ╰────────────────────────────────────────────────────────╯
 
- ↵ Jump   Esc Back   Tab Usage   j/k Move
+ ↵ Jump   Esc Back   j/k Agents   Tab Usage

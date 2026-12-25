@@ -15,6 +15,9 @@ use super::{
     usage::ProviderSnapshot,
 };
 
+/// How long a first `q` waits for the second one that exits.
+const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Agents,
@@ -124,6 +127,8 @@ pub struct DashboardState {
     pub ensure_focus_visible: bool,
     pub usage: Vec<ProviderSnapshot>,
     pub status_banner: Option<(String, Instant)>,
+    /// When a first `q` armed the quit confirmation.
+    pub quit_armed_at: Option<Instant>,
     pub hit_map: HitMap,
 }
 
@@ -145,6 +150,7 @@ impl DashboardState {
             ensure_focus_visible: false,
             usage: Vec::new(),
             status_banner: None,
+            quit_armed_at: None,
             hit_map: HitMap::default(),
         }
     }
@@ -230,6 +236,18 @@ impl DashboardState {
             .filter(|(_, time)| time.elapsed() < Duration::from_secs(6))
             .map(|(msg, _)| msg.as_str())
     }
+    /// Whether the next `q` exits, and so whether the quit warning is showing.
+    pub fn quit_armed(&self) -> bool {
+        self.quit_armed_at
+            .is_some_and(|time| time.elapsed() < QUIT_CONFIRM_WINDOW)
+    }
+    fn confirm_quit(&mut self, armed: bool) -> DashboardAction {
+        if armed {
+            return DashboardAction::Quit;
+        }
+        self.quit_armed_at = Some(Instant::now());
+        DashboardAction::None
+    }
     pub fn is_expanded(&self, group_idx: usize) -> bool {
         self.groups
             .get(group_idx)
@@ -311,6 +329,9 @@ impl DashboardState {
         if key.kind == KeyEventKind::Release {
             return DashboardAction::None;
         }
+        // Every key cancels the warning; only `q` can confirm it or arm it again.
+        let quit_armed = self.quit_armed();
+        self.quit_armed_at = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return DashboardAction::Quit;
@@ -325,7 +346,7 @@ impl DashboardState {
         if self.active_tab == Tab::Usage {
             return match key.code {
                 KeyCode::Char('r') => DashboardAction::ManualUsageRefresh,
-                KeyCode::Char('q') => DashboardAction::Quit,
+                KeyCode::Char('q') => self.confirm_quit(quit_armed),
                 _ => DashboardAction::None,
             };
         }
@@ -357,7 +378,9 @@ impl DashboardState {
                     self.focus = Focus::Group(group);
                     self.ensure_focus_visible = true;
                 }
-                Focus::Group(_) if key.code == KeyCode::Char('q') => return DashboardAction::Quit,
+                Focus::Group(_) if key.code == KeyCode::Char('q') => {
+                    return self.confirm_quit(quit_armed);
+                }
                 _ => {}
             },
             _ => {}
@@ -366,6 +389,9 @@ impl DashboardState {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> DashboardAction {
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.quit_armed_at = None;
+        }
         match mouse.kind {
             MouseEventKind::ScrollDown if self.active_tab == Tab::Agents => self.scroll_down(1),
             MouseEventKind::ScrollUp if self.active_tab == Tab::Agents => self.scroll_up(1),
@@ -566,6 +592,7 @@ mod tests {
         assert_eq!(state.focus, Focus::Group(0));
         assert!(!state.is_expanded(0));
         assert_eq!(key(&mut state, KeyCode::Esc), DashboardAction::None);
+        assert_eq!(key(&mut state, KeyCode::Char('q')), DashboardAction::None);
         assert_eq!(key(&mut state, KeyCode::Char('q')), DashboardAction::Quit);
         for (code, expected) in [('d', 5), ('d', 10), ('u', 5), ('u', 0), ('u', 0)] {
             state.handle_key(
@@ -595,6 +622,7 @@ mod tests {
             DashboardAction::ManualUsageRefresh
         );
         assert_eq!(key(&mut state, KeyCode::Esc), DashboardAction::None);
+        assert_eq!(key(&mut state, KeyCode::Char('q')), DashboardAction::None);
         assert_eq!(key(&mut state, KeyCode::Char('q')), DashboardAction::Quit);
         key(&mut state, KeyCode::Char('j'));
         assert_eq!(state.focus, focus);
@@ -657,6 +685,88 @@ mod tests {
         }
         click(&mut state, HitTarget::AgentRow(99, 99));
         assert_eq!(state.focus, Focus::Group(1));
+    }
+
+    #[test]
+    fn quit_needs_a_second_q_in_time() {
+        for tab in [Tab::Agents, Tab::Usage] {
+            let mut state = fixture();
+            state.active_tab = tab;
+            let q = KeyCode::Char('q');
+            assert!(!state.quit_armed());
+            assert_eq!(key(&mut state, q), DashboardAction::None);
+            assert!(state.quit_armed());
+
+            // Releasing the first `q` neither confirms nor cancels.
+            let release = KeyEvent::new_with_kind(q, KeyModifiers::NONE, KeyEventKind::Release);
+            assert_eq!(state.handle_key(release, 10), DashboardAction::None);
+            assert!(state.quit_armed());
+            assert_eq!(key(&mut state, q), DashboardAction::Quit);
+
+            state.quit_armed_at = Some(Instant::now() - QUIT_CONFIRM_WINDOW);
+            assert!(!state.quit_armed());
+            assert_eq!(key(&mut state, q), DashboardAction::None);
+            assert!(state.quit_armed());
+
+            // Pointer movement and scrolling leave the warning alone.
+            for kind in [MouseEventKind::Moved, MouseEventKind::ScrollDown] {
+                state.handle_mouse(MouseEvent {
+                    kind,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                });
+                assert!(state.quit_armed());
+            }
+        }
+    }
+
+    #[test]
+    fn other_input_cancels_quit_and_still_acts() {
+        let q = KeyCode::Char('q');
+        let mut state = fixture();
+        key(&mut state, q);
+        key(&mut state, KeyCode::Char('j'));
+        assert_eq!(state.focus, Focus::Group(1));
+        assert!(!state.quit_armed());
+        assert_eq!(key(&mut state, q), DashboardAction::None);
+        click(&mut state, HitTarget::GroupCard(0));
+        assert_eq!(state.focus, Focus::Group(0));
+        assert!(!state.quit_armed());
+        assert_eq!(key(&mut state, q), DashboardAction::None);
+        key(&mut state, KeyCode::Tab);
+        assert_eq!(state.active_tab, Tab::Usage);
+        assert!(!state.quit_armed());
+
+        assert_eq!(key(&mut state, q), DashboardAction::None);
+        assert_eq!(
+            key(&mut state, KeyCode::Char('r')),
+            DashboardAction::ManualUsageRefresh
+        );
+        assert_eq!(key(&mut state, q), DashboardAction::None);
+        assert_eq!(
+            click(&mut state, HitTarget::UsageRefresh),
+            DashboardAction::ManualUsageRefresh
+        );
+        assert!(!state.quit_armed());
+    }
+
+    #[test]
+    fn leaving_a_group_does_not_arm_quit_and_ctrl_c_is_immediate() {
+        let mut state = fixture();
+        key(&mut state, KeyCode::Enter);
+        assert_eq!(key(&mut state, KeyCode::Char('q')), DashboardAction::None);
+        assert_eq!(state.focus, Focus::Group(0));
+        assert!(!state.quit_armed());
+        assert_eq!(key(&mut state, KeyCode::Char('q')), DashboardAction::None);
+        assert!(state.quit_armed());
+
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for tab in [Tab::Agents, Tab::Usage] {
+            let mut state = fixture();
+            state.active_tab = tab;
+            assert_eq!(state.handle_key(ctrl_c, 10), DashboardAction::Quit);
+        }
     }
 
     #[test]
