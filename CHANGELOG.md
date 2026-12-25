@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/0xKahi/pane-mux/compare/v0.5.1...v0.5.2) - 2026-12-25
+
+### Added
+
+- *(rex)* confirm quit and distinguish entered groups in the agent dashboard ([#28](https://github.com/0xKahi/pane-mux/pull/28))
+
 ## [0.5.1](https://github.com/0xKahi/pane-mux/compare/v0.5.0...v0.5.1) - 2026-12-24
 
 ### Fixed
