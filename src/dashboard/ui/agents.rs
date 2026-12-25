@@ -14,7 +14,7 @@ use ratatui::{
 use super::theme::*;
 use crate::dashboard::{
     sprites::KittySpriteBank,
-    state::{DashboardState, Focus, HitTarget},
+    state::{AgentGroup, DashboardState, Focus, HitTarget},
     types::{AgentInfo, AgentState, Harness, LogEntryKind, ThinkingLevel},
 };
 
@@ -110,34 +110,18 @@ pub fn render(
         );
         let group = &state.groups[i];
         let expanded = state.is_expanded(i);
-        let color = if focus == i { ACCENT } else { BORDER };
-        let count = group.agents.len();
-        let arrow = if expanded { "▾" } else { "▸" };
-        let right = if card.width >= 32 {
-            format!(
-                " {count} agent{}  {arrow} ",
-                if count == 1 { "" } else { "s" }
-            )
-        } else {
-            format!(" {arrow} ")
-        };
-        let title = fit(
-            &format!(" {} · {} ", group.session_label, group.window_label),
-            card.width.saturating_sub(right.len() as u16 + 2),
+        let (left, right) = card_titles(
+            group,
+            expanded,
+            state.focus,
+            focus == i,
+            card.width.saturating_sub(2),
         );
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(color)
-            .title_top(
-                Line::from(title)
-                    .fg(if focus == i { ACCENT } else { TEXT })
-                    .bold(),
-            )
-            .title_top(
-                Line::from(right)
-                    .fg(if focus == i { ACCENT } else { SECONDARY })
-                    .right_aligned(),
-            );
+            .border_style(if focus == i { ACCENT } else { BORDER })
+            .title_top(left)
+            .title_top(right.right_aligned());
         let inner = block.inner(card);
         frame.render_widget(block, card);
         state.hit_map.push(card, HitTarget::GroupCard(i));
@@ -151,6 +135,57 @@ pub fn render(
             render_overview(frame, inner, state, i, sprite_ids);
         }
     }
+}
+
+/// Build a card's left and right titles for `width` columns between its corners.
+///
+/// When space is short, the agent count goes first, then the chip shrinks, then the name is
+/// truncated. The focus cue and the chevron always stay.
+fn card_titles(
+    group: &AgentGroup,
+    expanded: bool,
+    focus: Focus,
+    focused: bool,
+    width: u16,
+) -> (Line<'static>, Line<'static>) {
+    let entered = focused && matches!(focus, Focus::Agent { .. });
+    let hovered = focused && !entered;
+    let cursor = if hovered { "› " } else { "" };
+    let name = format!(" {cursor}{} · {} ", group.session_label, group.window_label);
+    let arrow = if expanded { "▾" } else { "▸" };
+    let count = group.agents.len();
+    let plural = if count == 1 { "" } else { "s" };
+    let mut right = format!(" {count} agent{plural}  {arrow} ");
+    let mut chip = if entered { " AGENT " } else { "" };
+
+    let columns = |text: &str| Span::raw(text).width() as u16;
+    // The chip is set off from the corner by one column.
+    let chip_columns = |chip: &str| if entered { 1 + columns(chip) } else { 0 };
+    let fits =
+        |chip: &str, right: &str| chip_columns(chip) + columns(&name) + columns(right) <= width;
+    if width < 30 || !fits(chip, &right) {
+        right = format!(" {arrow} ");
+        if entered && !fits(chip, &right) {
+            chip = " A ";
+        }
+    }
+    let name = fit(
+        &name,
+        width.saturating_sub(chip_columns(chip) + columns(&right)),
+    );
+
+    let left = if entered {
+        Line::from(vec![
+            Span::raw(" "),
+            chip.fg(SELECTED).bg(ACCENT).bold(),
+            name.fg(ACCENT).bold(),
+        ])
+    } else if hovered {
+        Line::from(name.fg(ACCENT).bg(SELECTED).bold())
+    } else {
+        Line::from(name.fg(TEXT).bold())
+    };
+    (left, Line::from(right.fg(SECONDARY)))
 }
 
 fn fit(text: &str, width: u16) -> String {
@@ -314,7 +349,7 @@ fn render_expanded(
     if !details.is_empty() {
         state.hit_map.push(details, HitTarget::DetailsBox(i));
         if let Some(agent) = state.focused_agent(i) {
-            render_details(frame, details, agent);
+            render_details(frame, details, agent, selected.is_none());
         }
     }
 }
@@ -330,7 +365,7 @@ fn render_row(
         frame
             .buffer_mut()
             .set_style(area, Style::default().bg(SELECTED));
-        frame.render_widget("▸".fg(ACCENT), area);
+        frame.render_widget("›".fg(ACCENT).bold(), area);
     }
     render_sprite(
         frame.buffer_mut(),
@@ -343,7 +378,7 @@ fn render_row(
     let first = Rect::new(x, area.y, width, 1);
     let label = format!("● {}", agent.state.as_str());
     let space = width.saturating_sub(Span::raw(&label).width() as u16 + 1);
-    let title = if !selected && space >= 12 && agent.status_msg.is_some() {
+    let title = if space >= 12 && agent.status_msg.is_some() {
         format!("{} · {}", name(agent.harness), agent.pane_label)
     } else {
         name(agent.harness).to_string()
@@ -362,7 +397,7 @@ fn render_row(
     );
 }
 
-fn render_details(frame: &mut Frame, area: Rect, agent: &AgentInfo) {
+fn render_details(frame: &mut Frame, area: Rect, agent: &AgentInfo, preview: bool) {
     let area = area.inner(ratatui::layout::Margin::new(1, 0));
     let model = agent.model.as_deref().unwrap_or("Model unavailable");
     let mut meter = agent.thinking.map(thinking_meter_spans).unwrap_or_default();
@@ -378,8 +413,9 @@ fn render_details(frame: &mut Frame, area: Rect, agent: &AgentInfo) {
         header.push(Span::raw(" "));
         header.extend(meter);
     }
+    let prefix = if preview { "Preview · " } else { "" };
     let mut lines = vec![
-        Line::from(fit(&agent.pane_label, area.width))
+        Line::from(fit(&format!("{prefix}{}", agent.pane_label), area.width))
             .fg(TEXT)
             .bold(),
         Line::from(header),
@@ -586,13 +622,13 @@ const fn state_color(state: AgentState) -> Color {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
     use crate::dashboard::{types::LogEntry, ui};
 
-    fn sample_agent(
+    pub(in crate::dashboard::ui) fn sample_agent(
         block_id: &str,
         session: &str,
         window: &str,
@@ -712,7 +748,7 @@ mod tests {
     fn details_rows(agent: &AgentInfo, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| render_details(frame, frame.area(), agent))
+            .draw(|frame| render_details(frame, frame.area(), agent, false))
             .unwrap();
         let buf = terminal.backend().buffer();
         (0..height)
@@ -799,6 +835,203 @@ mod tests {
         state.focus = Focus::Agent { group: 0, agent: 0 };
         let out = render_to_string(&mut state, 96, 16);
         insta::assert_snapshot!(out);
+    }
+
+    #[test]
+    fn snapshot_hovered_expanded_agents_card() {
+        let mut state = expanded_pair();
+        let out = render_to_string(&mut state, 96, 16);
+        insta::assert_snapshot!(out);
+    }
+
+    /// Two groups, the first expanded with two agents, focus at group level.
+    fn expanded_pair() -> DashboardState {
+        let mut state = DashboardState::new();
+        state.set_agents(vec![
+            sample_agent("b1", "work", "dev", Harness::Pi, AgentState::Blocked),
+            sample_agent("b2", "work", "dev", Harness::Codex, AgentState::Done),
+            sample_agent("b3", "home", "etc", Harness::Claude, AgentState::Idle),
+        ]);
+        state.expanded.insert(state.groups[0].key.clone());
+        state
+    }
+
+    fn draw(
+        state: &mut DashboardState,
+        width: u16,
+        height: u16,
+        ids: Option<&HashMap<String, u32>>,
+    ) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| ui::render(frame, state, ids, 1_700_000_000))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    /// Style of the first cell of `needle` on row `y`.
+    fn style_of(buf: &Buffer, y: u16, needle: &str) -> Style {
+        let row = row_text(buf, y);
+        let at = row
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} not in {row:?}"));
+        buf[(row[..at].chars().count() as u16, y)].style()
+    }
+
+    fn top_rows(buf: &Buffer) -> Vec<u16> {
+        (0..buf.area.height)
+            .filter(|&y| row_text(buf, y).contains('╭'))
+            .collect()
+    }
+
+    const ENTERED: Focus = Focus::Agent { group: 0, agent: 0 };
+
+    #[test]
+    fn card_titles_and_styles_follow_focus() {
+        for width in [60, 96] {
+            let mut state = expanded_pair();
+            let buf = draw(&mut state, width, 40, None);
+            let tops = top_rows(&buf);
+            assert!(row_text(&buf, tops[0]).contains("╭ › work · dev ─"));
+            for needle in ["› ", "work"] {
+                let style = style_of(&buf, tops[0], needle);
+                assert_eq!((style.fg, style.bg), (Some(ACCENT), Some(SELECTED)));
+                assert!(style.add_modifier.contains(Modifier::BOLD));
+            }
+            assert_eq!(style_of(&buf, tops[0], "╭").fg, Some(ACCENT));
+            assert_eq!(style_of(&buf, tops[0], "▾").fg, Some(SECONDARY));
+
+            state.focus = ENTERED;
+            let buf = draw(&mut state, width, 40, None);
+            assert_eq!(top_rows(&buf), tops, "entering must not shift cards");
+            let title = row_text(&buf, tops[0]);
+            assert!(title.contains("╭  AGENT  work · dev ─"), "{title}");
+            assert!(!title.contains('›'));
+            let chip = style_of(&buf, tops[0], "AGENT");
+            assert_eq!((chip.fg, chip.bg), (Some(SELECTED), Some(ACCENT)));
+            let name = style_of(&buf, tops[0], "work");
+            assert_eq!((name.fg, name.bg), (Some(ACCENT), Some(Color::Reset)));
+            assert_eq!(style_of(&buf, tops[0], "▾").fg, Some(SECONDARY));
+
+            // The other card carries no cue in either state.
+            assert!(row_text(&buf, tops[1]).contains("╭ home · etc ─"));
+            assert_eq!(style_of(&buf, tops[1], "home").fg, Some(TEXT));
+            assert_eq!(style_of(&buf, tops[1], "╭").fg, Some(BORDER));
+            assert_eq!(style_of(&buf, tops[1], "▸").fg, Some(SECONDARY));
+        }
+    }
+
+    #[test]
+    fn narrow_titles_drop_count_then_chip_then_name() {
+        let state = expanded_pair();
+        let titles = |focus, width| {
+            let (left, right) = card_titles(&state.groups[0], true, focus, true, width);
+            assert!(left.width() + right.width() <= usize::from(width));
+            format!("{left}|{right}")
+        };
+        // " work · dev " is 12 columns, the chip 8 and " 2 agents  ▾ " 13.
+        assert_eq!(titles(ENTERED, 33), "  AGENT  work · dev | 2 agents  ▾ ");
+        assert_eq!(titles(ENTERED, 32), "  AGENT  work · dev | ▾ ");
+        assert_eq!(titles(ENTERED, 23), "  AGENT  work · dev | ▾ ");
+        assert_eq!(titles(ENTERED, 22), "  A  work · dev | ▾ ");
+        assert_eq!(titles(ENTERED, 19), "  A  work · dev | ▾ ");
+        assert_eq!(titles(ENTERED, 18), "  A  work · de…| ▾ ");
+        assert_eq!(titles(ENTERED, 8), "  A …| ▾ ");
+        assert_eq!(titles(Focus::Group(0), 17), " › work · dev | ▾ ");
+        assert_eq!(titles(Focus::Group(0), 16), " › work · de…| ▾ ");
+        assert_eq!(titles(Focus::Group(0), 8), " › w…| ▾ ");
+    }
+
+    #[test]
+    fn wide_characters_are_measured_in_columns() {
+        let mut state = expanded_pair();
+        state.groups[0].session_label = "日本語".into();
+        let (left, right) = card_titles(&state.groups[0], true, ENTERED, true, 25);
+        assert_eq!(left.to_string(), "  AGENT  日本語 · dev ");
+        assert_eq!(left.width() + right.width(), 25);
+        let (left, _) = card_titles(&state.groups[0], true, ENTERED, true, 16);
+        assert_eq!(left.to_string(), "  A  日本語 …");
+    }
+
+    #[test]
+    fn focus_cue_survives_tiny_viewports() {
+        for (width, height) in [(10, 5), (20, 5), (36, 5), (96, 5), (96, 6)] {
+            let mut state = expanded_pair();
+            state.ensure_focus_visible = true;
+            let buf = draw(&mut state, width, height, None);
+            let title = row_text(&buf, top_rows(&buf)[0]);
+            assert!(title.contains("› ") && title.contains('▾'), "{title}");
+
+            state.focus = ENTERED;
+            let buf = draw(&mut state, width, height, None);
+            let y = top_rows(&buf)[0];
+            let title = row_text(&buf, y);
+            assert!(title.contains(" A") && title.contains('▾'), "{title}");
+            assert_eq!(style_of(&buf, y, "A").bg, Some(ACCENT));
+        }
+    }
+
+    #[test]
+    fn only_an_entered_group_marks_a_row_and_drops_the_preview_label() {
+        for width in [60, 96] {
+            let mut state = expanded_pair();
+            let marked = |buf: &Buffer| {
+                (0..buf.area.height)
+                    .filter(|&y| row_text(buf, y).contains("│›"))
+                    .collect::<Vec<_>>()
+            };
+            let text = |buf: &Buffer| {
+                (0..buf.area.height)
+                    .map(|y| row_text(buf, y))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let hovered = draw(&mut state, width, 40, None);
+            assert!(marked(&hovered).is_empty());
+            assert!(text(&hovered).contains("Preview · pi-pane"));
+            assert!(text(&hovered).contains("Pi · pi-pane"));
+
+            // Expanded, but another group has focus.
+            state.focus = Focus::Group(1);
+            let unfocused = draw(&mut state, width, 40, None);
+            assert!(marked(&unfocused).is_empty());
+            assert!(text(&unfocused).contains("Preview · pi-pane"));
+
+            state.focus = ENTERED;
+            let entered = draw(&mut state, width, 40, None);
+            assert!(!text(&entered).contains("Preview"));
+            assert!(text(&entered).contains("Pi · pi-pane"));
+            let rows = marked(&entered);
+            assert_eq!(rows.len(), 1);
+            for y in [rows[0], rows[0] + 1] {
+                assert_eq!(entered[(3, y)].bg, SELECTED);
+                assert_eq!(hovered[(3, y)].bg, Color::Reset);
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_a_row_keeps_sprite_ids() {
+        let ids = HashMap::from([("b1".to_owned(), 0x01_02_03), ("b2".to_owned(), 7)]);
+        let mut state = expanded_pair();
+        let hovered = draw(&mut state, 96, 40, Some(&ids));
+        state.focus = ENTERED;
+        let entered = draw(&mut state, 96, 40, Some(&ids));
+        let y = (0..40)
+            .find(|&y| row_text(&entered, y).contains("│›"))
+            .unwrap();
+        for row in [y, y + 1] {
+            // Inset, border and cursor come before the sprite.
+            for x in 3..3 + SPRITE_W {
+                assert_eq!(entered[(x, row)].fg, hovered[(x, row)].fg);
+                assert_eq!(entered[(x, row)].fg, Color::Rgb(1, 2, 3));
+                assert_eq!(entered[(x, row)].symbol(), hovered[(x, row)].symbol());
+            }
+        }
     }
 
     #[test]

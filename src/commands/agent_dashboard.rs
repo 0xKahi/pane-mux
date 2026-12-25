@@ -169,6 +169,7 @@ fn run_ui_loop(
     let mut graphics_out = terminal::output()?;
     let mut dirty = true;
     let mut had_status = false;
+    let mut had_quit_warning = false;
 
     loop {
         while let Ok(msg) = event_rx.try_recv() {
@@ -188,6 +189,12 @@ fn run_ui_loop(
             dirty = true;
         }
         had_status = has_status;
+
+        let has_quit_warning = state.quit_armed();
+        if had_quit_warning && !has_quit_warning {
+            dirty = true;
+        }
+        had_quit_warning = has_quit_warning;
 
         if dirty {
             if let Err(err) = upload_visible_sprites(
